@@ -17,6 +17,11 @@
 // ask with --print, so that it stays out of an AI assistant's conversation, which is sent to its model.
 // The default server, stg.beaket.com, is Beaket's beta; Beaket will run on beaket.com later.
 //
+// Without a team (0.24), nothing here connects to a server: in a repository with a decisions/ folder, the SessionStart
+// hooks list its records and give the same rules for a choice, the bundle and plain words, and `card`, `bundle`,
+// `choices` and `hand` work on this machine alone; a record is shared as the code is, by committing it. A team is a
+// beta the person turns on with `team create` or `team join`.
+//
 // The folder chooses the team, not the machine: a repository names its team in .beaket/team, and only
 // after the person trusted that file here (team use) does any command read or write that team. No file,
 // or a file not trusted since it changed, means no team: nothing is shown and nothing is pushed.
@@ -40,11 +45,12 @@
 //   node beaket.mjs card <file | - | json> [--ask] [--width N]   draw the card for a choice; --ask prints the card for the session's message and the question with options for Claude Code
 //   node beaket.mjs choices [--base REF | -]       the changed lines of the kinds people care about (data, database structure, money, what customers see, outside services, defaults), from the diff against where the branch started; - reads a diff on standard input
 //   node beaket.mjs bundle <file | -> [--ask]      draw the bundle of what the AI chose, for the author to answer before review; --ask prints it with one question per choice for Claude Code
-//   node beaket.mjs hand <file | - | json> [--to <name>] [--dry]   hand a card's question to the team (beaket/beaket#3179): write it as a record left to decide, with no answer, share it, and the first screen offers it; --to names who should answer first; --dry writes the file and shares nothing
+//   node beaket.mjs hand <file | - | json> [--to <name>] [--dry]   hand a card's question to the team (beaket/beaket#3179): write it as a record left to decide, with no answer, share it, and the first screen offers it; --to names who should answer first; --dry writes the file and shares nothing; without a team, it only writes the file to decisions/
 //   node beaket.mjs close <n> <why...>           close the thing to decide `next n` shows, with one line saying it no longer needs deciding; the line stays on its record, and the first screen offers it no more
 //   node beaket.mjs reopen <file | id> <item words...>   reopen a thing to decide closed on that record; a line says so, and the first screen offers it again
-//   node beaket.mjs session-start [--json]       for the SessionStart hook: pull, then print the index and the rules, the card for a choice included (--json for GitHub Copilot)
-//   node beaket.mjs plain-words [--json | --print]   for a second SessionStart hook: in a folder with a team (with --print, in any folder), the plain-words rules (beaket/beaket#3189), in an output of their own so that they take no room from the records' titles
+//   node beaket.mjs session-start [--json]       for the SessionStart hook: pull, then print the index and the rules, the card for a choice included (--json for GitHub Copilot);
+//                                                without a team, the index of the repository's decisions/ and the same rules, with nothing sent anywhere (0.24)
+//   node beaket.mjs plain-words [--json | --print]   for a second SessionStart hook: in a folder with a team or a decisions/ folder (with --print, in any folder), the plain-words rules (beaket/beaket#3189), in an output of their own so that they take no room from the records' titles
 import { webcrypto as crypto, createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -201,6 +207,42 @@ function folderTeam() {
   if (!config.member) return { why: `${CONFIG} holds team ${marker.team} from a team with one shared code, which Beaket no longer serves. Leave it (\`team leave ${marker.team}\`) and ask a manager for an invite.` };
   if (all.markers[marker.file] !== marker.hash) return { why: `${marker.file} names team ${marker.team}, but you have not trusted this file here${all.markers[marker.file] ? " since it changed" : ""}. If that is right, run \`team use\` in this repository; until then nothing of that team is read or shared here.` };
   return { config, marker };
+}
+
+// Without a team (0.24): the repository's own decisions/ folder, read where it is, with nothing sent anywhere. The
+// folder is decisions/ at the root of the git repository the working directory is in, or in the working directory
+// outside one; it turns the session's rules on only when it is there, so that a repository without one hears nothing.
+function localDecisions(from = process.cwd()) {
+  const git = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: from, encoding: "utf8" });
+  const root = (git.status === 0 && git.stdout.trim()) || from;
+  const dir = join(root, "decisions");
+  return existsSync(dir) && statSync(dir).isDirectory() ? { root, dir } : null;
+}
+
+// The folder's mode: its trusted team ({ config, marker }), else its decisions/ folder ({ local, why }), else
+// neither ({ why }). A team trusted here always wins, so that a folder with a team works as before.
+function folderMode() {
+  const team = folderTeam();
+  if (team.config) return team;
+  const local = localDecisions();
+  return local ? { ...team, local } : team;
+}
+
+// The records in a decisions/ folder, newest first, as the session is told of them: title, date, status and file.
+function localIndex(dir) {
+  return readdirSync(dir)
+    .filter((f) => f.endsWith(".md"))
+    .flatMap((f) => {
+      const file = join(dir, f);
+      const text = readFileSync(file, "utf8");
+      if (PRIVATE.test(text)) return [];
+      const title = shown(/^# (.+)$/m.exec(text)?.[1] ?? basename(f, ".md"), 80);
+      const date = day(line(text, ["Date", "날짜", "日付"])) ?? headOf(text).day ?? day(f.slice(0, 10)) ?? statSync(file).mtime.toISOString().slice(0, 10);
+      const status = shown(line(text, ["Status", "상태", "状態"]) ?? "decided", 20).toLowerCase();
+      return [{ file: `decisions/${shown(f, 80)}`, title, date, status }];
+    })
+    .sort((a, b) => b.date.localeCompare(a.date) || a.file.localeCompare(b.file))
+    .slice(0, INDEX_SIZE);
 }
 
 function personName(rest) {
@@ -747,6 +789,15 @@ const CARD_WORDS = {
   ja: { badge: term("toDecide", "ja"), happened: term("happened", "ja"), choice: term("choice", "ja"), recommend: "おすすめ", open: "まだ決まらないこと", kept: "答えはチームの決定として残ります", tag: "おすすめ", by: "エージェント", hand: "チームの決めることに回す", handNote: "今は決めません。この問いがチームの最初の画面に上がり、答えが出るまで AI はこの部分に手をつけず、残りだけ進めます。", still: term("stillOpen", "ja"), answers: term("answers", "ja"), cardRec: term("claudeRec", "ja"), either: "どちらを選んでも残ること", closed: "閉じた（もう決めなくてよい）", reopened: "再び開いた" },
   en: { badge: term("toDecide", "en"), happened: term("happened", "en"), choice: term("choice", "en"), recommend: "Recommended", open: term("stillOpen", "en"), kept: "Your answer is kept as a team decision", tag: "recommended", by: "the agent", hand: "Hand it to the team to decide", handNote: "Not decided now. The question goes to the team's first screen; until it is answered, the AI leaves this part alone and does the rest.", still: term("stillOpen", "en"), answers: term("answers", "en"), cardRec: term("claudeRec", "en"), either: "Open whichever is chosen", closed: "Closed (no longer needs deciding)", reopened: "Reopened" },
 };
+// Without a team (0.24), the answer is kept as a record in the repository and a question handed on is left open there,
+// for the team to read in the pull request; nothing goes to a team's first screen. The card and the bundle use these
+// words in a folder with no team.
+const LOCAL_CARD_WORDS = {
+  ko: { kept: "답하면 저장소의 결정 기록으로 남아요", handNote: "지금 정하지 않아요. 이 질문은 저장소의 결정 기록에 정할 것으로 남아 PR에서 팀이 봐요. 답이 올 때까지 AI는 이 부분을 손대지 않고 나머지만 해요." },
+  ja: { kept: "答えはリポジトリの決定記録として残ります", handNote: "今は決めません。この問いはリポジトリの決定記録に決めることとして残り、PRでチームが見ます。答えが出るまで AI はこの部分に手をつけず、残りだけ進めます。" },
+  en: { kept: "Your answer is kept as a decision record in the repository", handNote: "Not decided now. The question is left open in the repository's decision records, for the team to see in the pull request; until it is answered, the AI leaves this part alone and does the rest." },
+};
+const useLocalWords = () => Object.entries(LOCAL_CARD_WORDS).forEach(([lang, words]) => Object.assign(CARD_WORDS[lang], words));
 // Only the question's options and the record's Still open items carry the words a person reads; the head keys
 // (Date, Status, Handed by, To be decided by) are the record templates' English keys in every language.
 const textLanguage = (text) => (/[가-힣]/.test(text) ? "ko" : /[぀-ヿ]/.test(text) ? "ja" : "en");
@@ -767,6 +818,11 @@ const PLAIN_WORDS = [
   "- Replace a metaphor (길, 자리, 고리, 창) by what happens, never by another metaphor. Say again what a sentence points back to (\"앞 카드에서 정한 …\"), since the reader did not see it.",
   "- Making a line plain never changes how sure it is (검토 중 never becomes 정함, a question never a statement), never drops an option's cost or an item still undecided, and adds no fact, number or question the source does not hold; where the source is unclear or contradicts itself, ask the person instead of choosing a reading. A term kept because a plainer word would hide a cost or a risk is explained in plain words where it first appears."
 ];
+
+// The rule for a choice, given by session-start: with a team, the answer is shared with it; without one (0.24), it is
+// kept as a record in the repository's decisions/ and goes in the same pull request.
+const cardRule = (local) =>
+  `Before you change anything for a request, find what it leaves open that the person or their team would want to answer, not you: who receives or sees something, what customers are shown, sent or charged, what it costs or adds to run, what is kept or dropped, what someone else must do. Stop before the first change and put it to the person as a card only when it is hard to undo once built (what is stored, sent or deleted, a database's structure, money, what customers are shown) or costs money to run; choose the rest yourself, build it, and put it in the bundle at the end of the work (decisions/2026-11-11-ai-choices-as-cards-at-end-of-work.md in beaket/beaket). A choice only about how the code is written, which nobody outside the code would notice, is yours: make it and go on. When the person must choose something that changes what gets built or written (two or more options, or a recommendation they take or turn down), put it to them as a card that a teammate who was not in this conversation can read, a person on the business side included, in the person's language. One choice per card; two choices are two cards. No file names, spec claim IDs, table, function or tool names: say what the thing does ("the server's database", not "D1 rows"). Name each option by what it does, never "the middle one" or "option 2". Draw it with the plugin's script, run alone, never chained: node ${self} card - --ask, with the card on standard input through a quoted heredoc (<<'CARD'), one part per line, in the person's language, never as JSON, whose braces Claude Code asks about every time: "title: " the decision to make, in one line, asked as a question; "happened: " what happened, in two to four plain sentences, on one line; "question: " the choice, as one question; for each of two to four options, "option: " what it does, then a line "+ " for each thing it gets and "- " for each thing it costs; "recommend: " the name of the option you recommend, as written on its option line; "why: " why; and "open: " for each thing that stays open whichever is chosen, when there is something. The script draws every card the same way, marks the recommendation as yours and adds the last line saying that the answer is kept as ${local ? "a decision record in the repository" : "a team decision"}; it refuses a card that breaks these rules and says why, so fix the words and run it again. It prints JSON; when it has "notes", read them first, draw the card again if a note names what you meant, and never show the notes to the person. Put its "card" in your message exactly as printed, the code block marked diff included, which colors gains and costs in the person's own theme, and right after it call AskUserQuestion with its "questions" exactly as printed, which shows each option's gains and costs beside the options while the person moves through them with the arrow keys. Where no tool to ask a question with options is available, run it without --ask and put what it prints in a fenced code block. An answer that selects no option (notes only) is not a choice: answer what the notes say and put the question again. A question that only clarifies the request (which file, which branch), a go-ahead, a correction of your work or a question of fact is not a card. Answering the card with a choice is the consent to keep it: say in one line what changes, as the plain-words rules say, then keep it at once with the decision-record skill, from the card and the answer (the option chosen without its recommendation mark, and the notes they added as their words), with no offer and no draft to confirm, and say in one line where it was written and ${local ? "that it goes in the same pull request as the change" : "that it was shared"}. If they answer with a question, answer it and put the card again. The question's last option hands the question to the team: when they pick it, run node ${self} hand - with the same card on standard input (add --to <name> when they say who should answer), say in one line where it was written and ${local ? "that it is left open in the repository's decision records, to go in the same pull request" : "that the team's To do (할 일) now offers it"}, and leave the part of the work that hangs on it untouched: finish the rest, say what was left out and that it waits on this thing to decide, and neither build it provisionally nor assume an answer.`;
 
 // The bundle's rule (beaket/beaket#3238): printed by its own SessionStart hook, beside the card's.
 const BUNDLE_RULE = [
@@ -1642,11 +1698,13 @@ try {
     // record's text, opened here; Beaket's server holds their words only sealed and cannot answer it.
     await windowServer();
   } else if (cmd === "status") {
-    const { config, why } = folderTeam();
+    const { config, why, local } = folderMode();
     const all = readAll();
     const lines = config
       ? [`This folder's team: ${config.team} at ${config.server}, as ${config.name} (${config.role}).${onBeta(config.server)} Records: sealed in ${cacheDir(config)}, opened with \`read\`.`]
-      : [why];
+      : local
+        ? [`This folder has no Beaket team. Its records are kept in ${local.dir} and shared as the code is, by committing them; nothing is sent to Beaket. Sharing with a team, end-to-end encrypted, is a beta the person turns on with the team skill.`, ...(Object.keys(all.teams).length ? [why] : [])]
+        : [why];
     for (const t of Object.values(all.teams)) if (t.team !== config?.team) lines.push(`Also in team ${t.team} at ${t.server}, as ${t.name} (${t.role}); not this folder's team.`);
     lines.push(`Script: ${self}`);
     console.log(lines.join("\n"));
@@ -1791,8 +1849,9 @@ try {
     }
   } else if (cmd === "hand") {
     // beaket/beaket#3179: the card's question goes to the team as a thing to decide, with no decision.
-    const { config, marker } = folderTeam();
-    if (!config) throw new Error(folderTeam().why);
+    // Without a team (0.24), the record is written to the repository's decisions/ and shared by committing it.
+    const { config, marker, local, why } = folderMode();
+    if (!config && !local) throw new Error(`${why} Without a team, \`hand\` writes to a decisions/ folder at the root of the repository; there is none here.`);
     const args = [sub, ...rest].filter((a) => a !== undefined);
     const at = args.indexOf("--to");
     const to = at >= 0 ? args[at + 1] : undefined;
@@ -1800,10 +1859,14 @@ try {
     const source = args.find((a, i) => !a.startsWith("--") && !(at >= 0 && i === at + 1));
     const card = readCard(source);
     const today = new Date().toISOString().slice(0, 10);
-    const file = newRecordFile(marker, today, slugOf(card.title) || `handed-${b64url(random(4)).toLowerCase().replace(/[^a-z0-9]/g, "")}`);
+    const home = config ? marker.dir : local.root;
+    if (!config) useLocalWords();
+    const file = newRecordFile({ dir: home }, today, slugOf(card.title) || `handed-${b64url(random(4)).toLowerCase().replace(/[^a-z0-9]/g, "")}`);
     writeFileSync(file, handRecord(card, { to, by: personName([]), today }));
-    const shownFile = file.startsWith(marker.dir) ? file.slice(marker.dir.length + 1) : file;
-    if (args.includes("--dry")) {
+    const shownFile = file.startsWith(home) ? file.slice(home.length + 1) : file;
+    if (!config) {
+      console.log(`Left open in the repository: ${shownFile}, with no decision in it${to ? `, for ${to} to answer first` : ""}. Nothing was sent anywhere (no Beaket team here). Commit it in the same pull request as the change, so that the team sees the question there. Leave the part of the work that hangs on this question untouched, finish the rest, and say what was left out and that it waits on this thing to decide.`);
+    } else if (args.includes("--dry")) {
       console.log(`Wrote ${shownFile}; nothing shared (--dry).`);
     } else {
       const shared = await shareRecord(config, file);
@@ -1875,12 +1938,13 @@ try {
     const text = !source || source === "-" ? readFileSync(0, "utf8") : readFileSync(source, "utf8");
     const bundle = parseBundleLines(text);
     checkBundle(bundle);
+    if (!folderTeam().config) useLocalWords();
     const out = bundleQuestion(bundle);
     if (args.includes("--ask")) console.log(JSON.stringify(out, null, 2));
     else console.log([out.card.replace(/^```diff\n|\n```$/g, ""), ...out.where].join("\n"));
   } else if (cmd === "bundle-rule") {
     // The bundle's rule, by a SessionStart hook of its own so that the record titles keep their room in the other.
-    if (folderTeam().config) {
+    if (folderTeam().config || localDecisions()) {
       const text = BUNDLE_RULE.join("\n").replaceAll("${self}", self);
       console.log(sub === "--json" ? JSON.stringify({ additionalContext: text }) : text);
     }
@@ -1893,6 +1957,7 @@ try {
     if (at >= 0 && !(columnsWanted >= 32)) throw new Error("--width takes a number of columns, 32 or more.");
     const source = args.find((a, i) => !a.startsWith("--") && !(at >= 0 && i === at + 1));
     const card = readCard(source);
+    if (!folderTeam().config) useLocalWords();
     if (args.includes("--ask")) {
       const notes = cardNotes(card);
       console.log(JSON.stringify({ ...(notes.length ? { notes } : {}), ...cardQuestion(card, columnsWanted ?? 72) }, null, 2));
@@ -1904,45 +1969,65 @@ try {
     }
   } else if (cmd === "plain-words") {
     // Printed beside the card rule by a SessionStart hook of its own: a hook's output may hold 10,000 characters, and
-    // session-start fills its own with the records' titles. The same condition as the card rule: the folder's team.
-    // --print: whatever the folder, for tools/copy-script.mjs.
-    if (sub === "--print" || folderTeam().config) {
+    // session-start fills its own with the records' titles. The same condition as the card rule: the folder's team,
+    // or without one its decisions/ folder (0.24). --print: whatever the folder, for tools/copy-script.mjs.
+    if (sub === "--print" || folderTeam().config || localDecisions()) {
       const text = PLAIN_WORDS.join("\n");
       console.log(sub === "--json" ? JSON.stringify({ additionalContext: text }) : text);
     }
   } else if (cmd === "session-start") {
-    // The folder's team only. No team on this machine: say nothing. A team on the machine but none trusted
-    // here: one line, so that a repository with records is not silent by mistake, and nothing of any team.
-    const { config, why } = folderTeam();
-    if (!config) {
+    // The folder's team. Without one, the repository's decisions/ folder (0.24): its records, read where they are,
+    // and the same rules, with nothing sent anywhere. Neither: say nothing, or, when the machine is in a team and the
+    // folder names one or has records, one line saying why no team is used here.
+    const { config, why, local } = folderMode();
+    const out = (text) => console.log(sub === "--json" ? JSON.stringify({ additionalContext: text }) : text);
+    if (!config && !local) {
       const teams = Object.keys(readAll().teams).length;
-      if (teams && (findMarker() || existsSync(join(process.cwd(), "decisions")))) console.log(sub === "--json" ? JSON.stringify({ additionalContext: why }) : why);
+      if (teams && findMarker()) out(why);
       process.exit(0);
     }
     let note = "";
-    try {
-      await pull(config, HOOK_TIMEOUT_MS);
-    } catch {
-      note = " (Beaket could not be reached; these are from the last pull)";
+    let list;
+    if (config) {
+      try {
+        await pull(config, HOOK_TIMEOUT_MS);
+      } catch {
+        note = " (Beaket could not be reached; these are from the last pull)";
+      }
+      list = await index(config);
+    } else {
+      list = localIndex(local.dir);
     }
-    const list = await index(config);
-    const card = `Before you change anything for a request, find what it leaves open that the person or their team would want to answer, not you: who receives or sees something, what customers are shown, sent or charged, what it costs or adds to run, what is kept or dropped, what someone else must do. Stop before the first change and put it to the person as a card only when it is hard to undo once built (what is stored, sent or deleted, a database's structure, money, what customers are shown) or costs money to run; choose the rest yourself, build it, and put it in the bundle at the end of the work (decisions/2026-11-11-ai-choices-as-cards-at-end-of-work.md in beaket/beaket). A choice only about how the code is written, which nobody outside the code would notice, is yours: make it and go on. When the person must choose something that changes what gets built or written (two or more options, or a recommendation they take or turn down), put it to them as a card that a teammate who was not in this conversation can read, a person on the business side included, in the person's language. One choice per card; two choices are two cards. No file names, spec claim IDs, table, function or tool names: say what the thing does ("the server's database", not "D1 rows"). Name each option by what it does, never "the middle one" or "option 2". Draw it with the plugin's script, run alone, never chained: node ${self} card - --ask, with the card on standard input through a quoted heredoc (<<'CARD'), one part per line, in the person's language, never as JSON, whose braces Claude Code asks about every time: "title: " the decision to make, in one line, asked as a question; "happened: " what happened, in two to four plain sentences, on one line; "question: " the choice, as one question; for each of two to four options, "option: " what it does, then a line "+ " for each thing it gets and "- " for each thing it costs; "recommend: " the name of the option you recommend, as written on its option line; "why: " why; and "open: " for each thing that stays open whichever is chosen, when there is something. The script draws every card the same way, marks the recommendation as yours and adds the last line saying that the answer is kept as a team decision; it refuses a card that breaks these rules and says why, so fix the words and run it again. It prints JSON; when it has "notes", read them first, draw the card again if a note names what you meant, and never show the notes to the person. Put its "card" in your message exactly as printed, the code block marked diff included, which colors gains and costs in the person's own theme, and right after it call AskUserQuestion with its "questions" exactly as printed, which shows each option's gains and costs beside the options while the person moves through them with the arrow keys. Where no tool to ask a question with options is available, run it without --ask and put what it prints in a fenced code block. An answer that selects no option (notes only) is not a choice: answer what the notes say and put the question again. A question that only clarifies the request (which file, which branch), a go-ahead, a correction of your work or a question of fact is not a card. Answering the card with a choice is the consent to keep it: say in one line what changes, as the plain-words rules say, then keep it at once with the decision-record skill, from the card and the answer (the option chosen without its recommendation mark, and the notes they added as their words), with no offer and no draft to confirm, and say in one line where it was written and that it was shared. If they answer with a question, answer it and put the card again. The question's last option hands the question to the team: when they pick it, run node ${self} hand - with the same card on standard input (add --to <name> when they say who should answer), say in one line where it was written and that the team's To do (할 일) now offers it, and leave the part of the work that hangs on it untouched: finish the rest, say what was left out and that it waits on this thing to decide, and neither build it provisionally nor assume an answer.`;
-    const share = `To share a new record: node ${self} push <file>.`;
+    const card = cardRule(!config);
+    // A team on this machine but not trusted here: say why above the repository's own records.
+    const teamNote = !config && Object.keys(readAll().teams).length && findMarker() ? [why] : [];
+    const share = config
+      ? `To share a new record: node ${self} push <file>.`
+      : "A record is shared as the code is: commit the file under decisions/, in the same pull request as the change it belongs to. Nothing is sent to Beaket from this repository. Sharing records with a Beaket team, end-to-end encrypted, is a beta the person turns on themselves with the team skill; do not offer it unasked.";
     if (list.length === 0) {
-      const text = [`This machine is in a Beaket team with no decision records yet${note}.`, card, share].join("\n");
-      console.log(sub === "--json" ? JSON.stringify({ additionalContext: text }) : text);
+      const head = config ? `This machine is in a Beaket team with no decision records yet${note}.` : "This repository keeps its decision records in decisions/ (Beaket, without a team), and has none yet.";
+      out([...teamNote, head, card, share].join("\n"));
       process.exit(0);
     }
-    // Rules first and the teammates' titles last, inside a fence nobody can guess, so that a title cannot pose
-    // as a rule; the whole stays under the 10,000 characters a hook's output may have, dropping the oldest titles.
+    // Rules first and the titles last, inside a fence nobody can guess, so that a title cannot pose as a rule; the
+    // whole stays under the 10,000 characters a hook's output may have, dropping the oldest titles.
     const fence = `beaket-records-${b64url(random(6))}`;
     const where = (file) => (existsSync(join(process.cwd(), "decisions", basename(file))) ? `decisions/${basename(file)}` : file);
-    const lines = list.map((r) => `- ${r.title} (${r.date}) — ${where(r.file)}${r.state !== "valid" ? ` [${r.state}]` : ""}`);
+    const lines = config
+      ? list.map((r) => `- ${r.title} (${r.date}) — ${where(r.file)}${r.state !== "valid" ? ` [${r.state}]` : ""}`)
+      : list.map((r) => `- ${r.title} (${r.date}) — ${r.file}${r.status !== "decided" ? ` [${r.status}]` : ""}`);
+    const head = config
+      ? `Your team's decision records (Beaket)${note}, newest first, sealed on this machine: open one with node ${self} read <file>, all with node ${self} read --all, or search them with node ${self} search <words>; to change one that is not in this repository, write it out with node ${self} read <file> --out decisions/<file> first and edit that file.`
+      : `This repository's decision records (Beaket, without a team), newest first, in decisions/ at the root of the repository (${local.root}): read a file there to open one, and search the folder for words.`;
+    const against = config
+      ? `When a request goes against a record, stop before doing anything and say so in at most five lines: the record's title, date and file name, its decision, and the reason in the decider's words, with one source link. Then ask the person one question only: did the premise change? Check the record's Premises first; a premise the world no longer meets is the contradiction to name. If they say yes, update the record (the change, the date and who, under Changes), share it (node ${self} push <file>) and run node ${self} answer <file> changed; if they say no, run node ${self} answer <file> unchanged and drop or change the action. A record marked [questioned] or [changed] above has an open question or a changed premise: read its Changes before relying on it.`
+      : "When a request goes against a record, stop before doing anything and say so in at most five lines: the record's title, date and file name, its decision, and the reason in the decider's words, with one source link. Then ask the person one question only: did the premise change? Check the record's Premises first; a premise the world no longer meets is the contradiction to name. If they say yes, update the record (the change, the date and who, under Changes, and Status: changed when the decision no longer stands as written) and put it in the same pull request; if they say no, drop or change the action. A record marked [open] above holds a question nobody has answered yet; one marked [changed], a changed premise: read its Changes before relying on it.";
     const compose = () =>
       [
-        `Your team's decision records (Beaket)${note}, newest first, sealed on this machine: open one with node ${self} read <file>, all with node ${self} read --all, or search them with node ${self} search <words>; to change one that is not in this repository, write it out with node ${self} read <file> --out decisions/<file> first and edit that file.`,
+        ...teamNote,
+        head,
         "Before changing something one of them covers, read that record and keep to its decision, or ask the person whether it should change. Cite a record by its title, its date and its file name (with its path under decisions/ when the repository has it), never as \"today\" or by a cache path alone.",
-        `When a request goes against a record, stop before doing anything and say so in at most five lines: the record's title, date and file name, its decision, and the reason in the decider's words, with one source link. Then ask the person one question only: did the premise change? Check the record's Premises first; a premise the world no longer meets is the contradiction to name. If they say yes, update the record (the change, the date and who, under Changes), share it (node ${self} push <file>) and run node ${self} answer <file> changed; if they say no, run node ${self} answer <file> unchanged and drop or change the action. A record marked [questioned] or [changed] above has an open question or a changed premise: read its Changes before relying on it.`,
+        against,
         "Say what a record covers and what it does not: a case it does not name (another variant, product or scope) is not settled by it; say it is open and who decided the record, and ask. When someone asks to reopen a decision or switch to another option, give the reason the record has for each option it rejected, not only the one they name, and who to talk to before writing a proposal. When a request follows a record, mention it in one line at most. Mark anything not from a record or the team's sources as your own general knowledge, and before citing a document as current, check it is not superseded or from a cancelled project.",
         card,
         share,
@@ -1957,7 +2042,7 @@ try {
       text = compose();
     }
     // Claude Code and Codex add plain stdout to the session; GitHub Copilot reads only JSON {additionalContext}.
-    console.log(sub === "--json" ? JSON.stringify({ additionalContext: text }) : text);
+    out(text);
   } else {
     const lines = readFileSync(self, "utf8").split("\n").slice(1);
     console.log(lines.slice(0, lines.findIndex((l) => !l.startsWith("//"))).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"));
