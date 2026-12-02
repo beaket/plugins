@@ -252,6 +252,13 @@ function personName(rest) {
   return (git.status === 0 && git.stdout.trim()) || userInfo().username;
 }
 
+// Without a team (0.24), who decided or handed a record is only `git config user.name`; with none, the line is left
+// out rather than guessed (from the repository's owner, its remote or this machine's account).
+function gitName() {
+  const git = spawnSync("git", ["config", "user.name"], { encoding: "utf8" });
+  return (git.status === 0 && git.stdout.trim()) || "";
+}
+
 const CLIPBOARD = {
   darwin: { copy: ["pbcopy"], paste: ["pbpaste"] },
   win32: { copy: ["clip"], paste: ["powershell", "-NoProfile", "-Command", "Get-Clipboard"] },
@@ -1096,11 +1103,18 @@ const kindOf = (k) => KINDS.find((x) => x.key === k || x.ko === k || x.ja === k 
 
 const SKIP_FILE = /(^|\/)(decisions|node_modules|dist|build|vendor|\.git)\/|(\.test\.|\.spec\.|__tests__\/|(^|\/)tests?\/)|(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|go\.sum|poetry\.lock)$|\.(md|txt|lock|snap|svg|png|jpe?g|gif|ico)$/;
 const UI_FILE = /\.(tsx|jsx|vue|svelte|html?|hbs|ejs|erb|liquid|mjml|astro)$|(^|\/)(locales?|i18n|messages|translations?|emails?|templates?)\//;
+// A data file the change writes, or where it is kept: a file write or rename, a path taken from an environment
+// variable with a default, or a .gitignore line that keeps a data folder or file out of git (0.24, jihnma/beaket-sandbox).
+const FILE_WRITE = /\b(writeFileSync|appendFileSync|renameSync|copyFileSync|createWriteStream|writeFile|appendFile)\s*\(|\bfs(\.promises)?\.(rename|copyFile)\s*\(|\.(write_text|write_bytes)\s*\(|\b(json|pickle|yaml|toml)\.dump\s*\(|\bopen\s*\([^)]*,\s*(mode\s*=\s*)?["'][wax]b?\+?["']|\bos\.(replace|rename)\s*\(|\bshutil\.(move|copy\w*)\s*\(/;
+const ENV_PATH = /\b(process\.env(\.\w+|\[[^\]]+\])|import\.meta\.env\.\w+|Deno\.env\.get\([^)]*\))\s*(\?\?|\|\|)\s*(path\.\w+\(|join\(|resolve\(|["'`][^"'`]*[/\\.][^"'`]*["'`])|\bos\.(environ\.get|getenv)\(\s*["'][^"']+["']\s*,\s*(["'][^"']*[/\\.][^"']*["']|os\.path\.|Path\()|\bENV\.fetch\(\s*["'][^"']+["']\s*,\s*["'][^"']*[/\\.]|\b(process\.env(\.\w+|\[[^\]]+\])|os\.(environ\.get|getenv)\(\s*["']\w+["'])[^;]*\b\w*(PATH|DIR|FILE|DB|DATA|STORE|STORAGE)\b|\b\w*_(PATH|DIR|FILE|DB|DATA|STORE|STORAGE)\w*\b[^;\n]*\b(process\.env|os\.environ|os\.getenv|ENV\[|getenv)/;
+const IGNORED_DATA = /(^|\/)\*?\.?(data|db|database|storage|store|uploads?|logs?|backups?|dumps?|var)(\/|$)|\.(db|sqlite3?|jsonl?|ndjson|csv|log|dump|bak)$/i;
 const DEPS_FILE = /(^|\/)(package\.json|requirements[\w-]*\.txt|pyproject\.toml|go\.mod|Cargo\.toml|Gemfile|composer\.json)$/;
 
 // One added line's kind, hardest to undo first, or none. Wide on purpose: the session drops what is not a choice.
 function lineKind(file, line) {
   if (/(^|\/)(migrations?|schema)(\/|\.)|\.sql$|\.prisma$/i.test(file) || /\b(create|alter|drop)\s+table\b|\badd\s+column\b/i.test(line)) return "schema";
+  if (/(^|\/)\.gitignore$/.test(file)) return IGNORED_DATA.test(line.trim()) && !line.trim().startsWith("#") ? "data" : null;
+  if (FILE_WRITE.test(line) || ENV_PATH.test(line)) return "data";
   if (/\b(console\.(log|info|warn|error)|logger\.\w+|log\.(info|warn|error|debug))\s*\(|\b(localStorage|sessionStorage|document\.cookie|setCookie)\b|\b(insert\s+into|update\s+\w+\s+set|delete\s+from)\b|\.(insert|upsert|save|put|delete)\s*\(|\b(sendMail|sendEmail|send_email|postMessage)\s*\(/i.test(line)) return "data";
   if (/\b(price|amount|currency|fee|charge|billing|payment|invoice|tax|discount|refund|subtotal|cents?)\b|[₩$€£¥]\s?\d/i.test(line)) return "money";
   if (DEPS_FILE.test(file) && /^\s*["']?[@\w./-]+["']?\s*[:=]\s*["']?[\^~>=<]*\d/.test(line)) return "outside";
@@ -1260,7 +1274,7 @@ function bundleQuestion(bundle, width = 72) {
 function handRecord(card, { to, by, today = new Date().toISOString().slice(0, 10) }) {
   const w = CARD_WORDS[cardLanguage(card)];
   const rec = card.recommend.by ?? (process.env.CLAUDECODE ? "Claude" : w.by);
-  const head = [`- Date: ${today}`, `- Status: open`, `- Handed by: ${by}`, ...(to ? [`- To be decided by: ${to}`] : [])];
+  const head = [`- Date: ${today}`, `- Status: open`, ...(by ? [`- Handed by: ${by}`] : []), ...(to ? [`- To be decided by: ${to}`] : [])];
   const options = card.options.map((o) => `- ${o.name}: ${[...listOf(o.gets).map((g) => `+ ${g}`), ...listOf(o.costs).map((c) => `− ${c}`)].join(" ")}`);
   const open = listOf(card.open);
   return [
@@ -1285,6 +1299,9 @@ function handRecord(card, { to, by, today = new Date().toISOString().slice(0, 10
 }
 
 const slugOf = (title) => title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+// Without a team (0.24): a title in Korean, Japanese or any script keeps its own letters in the file name (NFC, so
+// that macOS and Linux write the same name), cut to 60 characters, not to a random handed-xxxx.
+const wordSlugOf = (title) => Array.from(title.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "")).slice(0, 60).join("").replace(/-+$/, "");
 
 // A new file under decisions/ of the folder's repository (the marker's folder), never over one that is there.
 function newRecordFile(marker, today, slug) {
@@ -1703,7 +1720,11 @@ try {
     const lines = config
       ? [`This folder's team: ${config.team} at ${config.server}, as ${config.name} (${config.role}).${onBeta(config.server)} Records: sealed in ${cacheDir(config)}, opened with \`read\`.`]
       : local
-        ? [`This folder has no Beaket team. Its records are kept in ${local.dir} and shared as the code is, by committing them; nothing is sent to Beaket. Sharing with a team, end-to-end encrypted, is a beta the person turns on with the team skill.`, ...(Object.keys(all.teams).length ? [why] : [])]
+        ? [
+            `This folder has no Beaket team. Its records are kept in ${local.dir} and shared as the code is, by committing them; nothing is sent to Beaket. Sharing with a team, end-to-end encrypted, is a beta the person turns on with the team skill.`,
+            gitName() ? `Decided by: ${gitName()} (git config user.name), unless the person names someone else.` : "Decided by: no name (git config user.name is empty); leave the Decided by line out unless the person names who decided.",
+            ...(Object.keys(all.teams).length ? [why] : []),
+          ]
         : [why];
     for (const t of Object.values(all.teams)) if (t.team !== config?.team) lines.push(`Also in team ${t.team} at ${t.server}, as ${t.name} (${t.role}); not this folder's team.`);
     lines.push(`Script: ${self}`);
@@ -1861,8 +1882,8 @@ try {
     const today = new Date().toISOString().slice(0, 10);
     const home = config ? marker.dir : local.root;
     if (!config) useLocalWords();
-    const file = newRecordFile({ dir: home }, today, slugOf(card.title) || `handed-${b64url(random(4)).toLowerCase().replace(/[^a-z0-9]/g, "")}`);
-    writeFileSync(file, handRecord(card, { to, by: personName([]), today }));
+    const file = newRecordFile({ dir: home }, today, (config ? slugOf(card.title) : wordSlugOf(card.title)) || `handed-${b64url(random(4)).toLowerCase().replace(/[^a-z0-9]/g, "")}`);
+    writeFileSync(file, handRecord(card, { to, by: config ? personName([]) : gitName(), today }));
     const shownFile = file.startsWith(home) ? file.slice(home.length + 1) : file;
     if (!config) {
       console.log(`Left open in the repository: ${shownFile}, with no decision in it${to ? `, for ${to} to answer first` : ""}. Nothing was sent anywhere (no Beaket team here). Commit it in the same pull request as the change, so that the team sees the question there. Leave the part of the work that hangs on this question untouched, finish the rest, and say what was left out and that it waits on this thing to decide.`);
@@ -1987,6 +2008,7 @@ try {
       process.exit(0);
     }
     let note = "";
+    let gitkeep = "";
     let list;
     if (config) {
       try {
@@ -1997,6 +2019,14 @@ try {
       list = await index(config);
     } else {
       list = localIndex(local.dir);
+      // git keeps no empty folder, so a new clone would have no decisions/ and hear nothing: until the first record,
+      // the folder holds a .gitkeep, made here when it is empty.
+      if (readdirSync(local.dir).length === 0) {
+        try {
+          writeFileSync(join(local.dir, ".gitkeep"), "");
+          gitkeep = "decisions/ was empty, and git keeps no empty folder: decisions/.gitkeep was made so that a new clone keeps it. Say so in one line, and that it goes in the next commit.";
+        } catch {}
+      }
     }
     const card = cardRule(!config);
     // A team on this machine but not trusted here: say why above the repository's own records.
@@ -2006,7 +2036,7 @@ try {
       : "A record is shared as the code is: commit the file under decisions/, in the same pull request as the change it belongs to. Nothing is sent to Beaket from this repository. Sharing records with a Beaket team, end-to-end encrypted, is a beta the person turns on themselves with the team skill; do not offer it unasked.";
     if (list.length === 0) {
       const head = config ? `This machine is in a Beaket team with no decision records yet${note}.` : "This repository keeps its decision records in decisions/ (Beaket, without a team), and has none yet.";
-      out([...teamNote, head, card, share].join("\n"));
+      out([...teamNote, head, ...(gitkeep ? [gitkeep] : []), card, share].join("\n"));
       process.exit(0);
     }
     // Rules first and the titles last, inside a fence nobody can guess, so that a title cannot pose as a rule; the
