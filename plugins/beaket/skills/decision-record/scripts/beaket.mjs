@@ -1298,10 +1298,9 @@ function handRecord(card, { to, by, today = new Date().toISOString().slice(0, 10
   ].join("\n");
 }
 
-const slugOf = (title) => title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
-// Without a team (0.24): a title in Korean, Japanese or any script keeps its own letters in the file name (NFC, so
-// that macOS and Linux write the same name), cut to 60 characters, not to a random handed-xxxx.
-const wordSlugOf = (title) => Array.from(title.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "")).slice(0, 60).join("").replace(/-+$/, "");
+// A handed question's file name (0.24, with or without a team): a title in Korean, Japanese or any script keeps its
+// own letters (NFC, so that macOS and Linux write the same name), cut to 60 characters, not to a random handed-xxxx.
+const slugOf = (title) => Array.from(title.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "")).slice(0, 60).join("").replace(/-+$/, "");
 
 // A new file under decisions/ of the folder's repository (the marker's folder), never over one that is there.
 function newRecordFile(marker, today, slug) {
@@ -1882,7 +1881,7 @@ try {
     const today = new Date().toISOString().slice(0, 10);
     const home = config ? marker.dir : local.root;
     if (!config) useLocalWords();
-    const file = newRecordFile({ dir: home }, today, (config ? slugOf(card.title) : wordSlugOf(card.title)) || `handed-${b64url(random(4)).toLowerCase().replace(/[^a-z0-9]/g, "")}`);
+    const file = newRecordFile({ dir: home }, today, slugOf(card.title) || `handed-${b64url(random(4)).toLowerCase().replace(/[^a-z0-9]/g, "")}`);
     writeFileSync(file, handRecord(card, { to, by: config ? personName([]) : gitName(), today }));
     const shownFile = file.startsWith(home) ? file.slice(home.length + 1) : file;
     if (!config) {
