@@ -1,11 +1,13 @@
 ---
 name: team
-description: Set up and explain the person's Beaket team, which shares decision records end-to-end encrypted. Use when the person asks to share decision records with teammates, to make or join a Beaket team, to invite or remove someone, to see who is in the team or who did what, to share or withdraw a record, to add a question to a record, to see the passports (what Beaket holds of each decision beside its text), to let another AI on their machine read them, or asks where records go, who can read them, whether Beaket can read them, or what leaves their machine when they use this plugin (for example "make a beaket team", "share our decisions with Priya", "can Beaket see our records?", "what leaves my machine?"), in any language.
+description: Set up and explain the person's Beaket team (beta), which shares decision records end-to-end encrypted. Use when the person asks to share decision records with teammates, to make or join a Beaket team, to invite or remove someone, to see who is in the team or who did what, to share or withdraw a record, to add a question to a record, to see the passports (what Beaket holds of each decision beside its text), to let another AI on their machine read them, or asks where records go, who can read them, whether Beaket can read them, or what leaves their machine when they use this plugin (for example "make a beaket team", "share our decisions with Priya", "can Beaket see our records?", "what leaves my machine?"), in any language.
 ---
 
 # Beaket team
 
 A Beaket team shares decision records among its members. A record is encrypted on the member's machine with a key only the team has, and Beaket keeps the ciphertext. Each member has their own key; managers invite and remove members. A machine can be in several teams, one key pair each, and the folder chooses the team: a repository names its team in `.beaket/team`, and a session reads and shares with that team only after the person trusted that file there (`team use`). No file, or one changed since, means no team: nothing is shown and nothing is shared. Your job is to set the team up, share only what the person chose, and answer questions about it from the code, not from memory.
+
+Sharing with a team is a beta, and it is off until the person turns it on: without a team the plugin connects to no server, and a repository's records live in its `decisions/` folder, shared as the code is, by committing them. Set a team up only when the person asks for one, and call it a beta when you do.
 
 The script is `node <skill>/scripts/beaket.mjs`, where `<skill>` is this skill's folder, the one that holds this SKILL.md. Use that path in every command and show it to the person when they ask. Run the script on its own, never chained with other commands by `;`, `&&` or `|` nor run from another folder with `cd`, so that a permission that allows the script covers it.
 
