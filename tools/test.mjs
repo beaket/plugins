@@ -100,14 +100,14 @@ test("bundle-record keeps who chose each choice: asked and answered, skipped, no
   assert.match(file, /^\d{4}-\d{2}-\d{2}-주문을-파일에-저장하기로-했어요\.md$/);
   assert.match(text, /^- Decided by: 박서연$/m);
   assert.match(text, /^## 누가 정했나$/m);
-  // Hardest to undo first, as the bundle asks them: data, data, money, seen | outside, default (past the four asked).
+  // Hardest to undo first, as the bundle asks them: data, data, money, seen; then outside, in the second bundle.
   const trail = text.split("## 누가 정했나\n")[1].trim().split("\n");
   assert.deepEqual(trail, [
     "- person · bundle · data · changed · 주문을 서버 파일에 저장해요",
     "- person · bundle · data · changed · 주문 기록을 남겨요",
     "- handed · bundle · money · handed · 가격을 1200원으로 해요",
     "- ai · bundle · seen · skipped · 고객에게 확인 메일을 보내요",
-    "- ai · bundle · outside · not asked · 외부 결제 서비스를 불러요",
+    "- ai · bundle · outside · skipped · 외부 결제 서비스를 불러요",
     "- person · bundle · default · kept · 기다리는 시간을 3초로 해요",
   ]);
   assert.match(text, /^- 주문을 서버 파일에 저장해요: 데이터베이스\(으\)로 바꿔요$/m);
@@ -126,6 +126,58 @@ test("bundle draws the same answered input it is given for bundle-record", () =>
   assert.equal(json.questions.length, 4);
   assert.match(json.card, /답하면 저장소의 결정 기록으로 남아요/);
 });
+
+// Six choices hard to undo and two defaults: four in the first bundle, the other two hard ones in a second.
+const MANY = `title: 주문 처리를 바꾸기로 했어요
+change: 주문 처리
+${["data", "data", "money", "seen", "outside", "schema"].map((k, i) => `choice: 선택 ${i + 1}\nkind: ${k}\nkeep: 이대로`).join("\n")}
+choice: 기다리는 시간을 3초로 해요
+kind: default
+choice: 다시 시도는 5번까지 해요
+kind: default
+`;
+
+test("a second bundle asks the choices hard to undo past the first four; defaults past them are not asked", () => {
+  const r = repo();
+  const first = JSON.parse(r.run(["bundle", "-", "--ask"], MANY).out);
+  assert.equal(first.questions.length, 4);
+  assert.equal(first.nextRound, 2);
+  assert.equal(first.rounds, 2);
+  assert.match(first.card, /되돌리기 어려운 2개가 더 있어요/);
+  assert.match(first.questions[3].question, /^4\. 선택 3/);
+  const second = JSON.parse(r.run(["bundle", "-", "--ask", "--round", "2"], MANY).out);
+  assert.equal(second.nextRound, undefined);
+  assert.deepEqual(second.questions.map((q) => q.question.split("\n")[0]), ["5. 선택 4", "6. 선택 5"]);
+  assert.match(second.card, /2번째 묶음이에요/);
+  assert.match(second.card, /나머지 2개는 AI가 정한 대로 두었어요/);
+  assert.match(r.run(["bundle", "-", "--ask", "--round", "3"], MANY).err, /2 round\(s\)/);
+  // Plain drawing takes --round too, with the file as its source.
+  writeFileSync(join(r.dir, "many.txt"), MANY);
+  assert.match(r.run(["bundle", "many.txt", "--round", "2"]).out, /5\s+선택 4/);
+  // A bundle of four or fewer is one round, as before.
+  assert.equal(JSON.parse(r.run(["bundle", "-", "--ask"], CARDLESS4).out).nextRound, undefined);
+
+  // Every choice answered keep but the fifth, asked in the second bundle and not answered.
+  const answered = MANY.replace(/(choice: 선택 (\d)\nkind: \w+\nkeep: 이대로)/g, (all, _, n) => (n === "5" ? all : `${all}\nanswer: keep`));
+  assert.equal(r.run(["bundle-record", "-"], answered).code, 0);
+  const trail = r.read(r.records()[0]).split("## 누가 정했나\n")[1].trim().split("\n");
+  assert.deepEqual(trail.slice(4), [
+    "- person · bundle · seen · kept · 선택 4",
+    "- ai · bundle · outside · skipped · 선택 5",
+    "- ai · bundle · default · not asked · 기다리는 시간을 3초로 해요",
+    "- ai · bundle · default · not asked · 다시 시도는 5번까지 해요",
+  ]);
+  assert.match(r.run(["bundle-rule"]).out, /--round/);
+});
+
+const CARDLESS4 = `change: 작은 변경
+choice: 하나
+kind: data
+choice: 둘
+kind: money
+choice: 셋
+kind: default
+`;
 
 test("bundle-record refuses what it cannot keep", () => {
   const r = repo();

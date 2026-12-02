@@ -46,7 +46,7 @@
 //   node beaket.mjs verify                       the SHA-256 of this script, and whether every copy of it in the plugin is the same
 //   node beaket.mjs card <file | - | json> [--ask] [--width N]   draw the card for a choice; --ask prints the card for the session's message and the question with options for Claude Code
 //   node beaket.mjs choices [--base REF | -]       the changed lines of the kinds people care about (data, database structure, money, what customers see, outside services, defaults), from the diff against where the branch started; - reads a diff on standard input
-//   node beaket.mjs bundle <file | -> [--ask]      draw the bundle of what the AI chose, for the author to answer before review; --ask prints it with one question per choice for Claude Code
+//   node beaket.mjs bundle <file | -> [--ask] [--round N] draw the bundle of what the AI chose, for the author to answer before review; --ask prints it with one question per choice for Claude Code; past four choices hard to undo, it prints nextRound, and --round 2 asks the rest
 //   node beaket.mjs bundle-record <file | ->       keep the bundle's answers as one record for the change, with a Who chose line per choice: the person, the AI alone, or handed (0.25)
 //   node beaket.mjs trail <file> card <kind>       note in a record kept from a card that the person chose it (Who chose, 0.25)
 //   node beaket.mjs tally [folder] [--since D] [--until D] [--json]   count the Who chose lines: the share of choices hard to undo the person settled before the merge
@@ -855,9 +855,9 @@ const cardRule = (local) =>
 const BUNDLE_RULE = [
   "At the end of the work, before you say it is done and before a pull request is opened, show the author the bundle of what you chose alone (beaket/beaket#3238).",
   "- Run node ${self} choices, alone: it lists the changed lines of the kinds people care about, found from the diff, not from what you remember choosing. For each hit that is a real choice, write one plain line of what was chosen, never a file name. No real choice: say in one line that there was none to check, end the commit message with the line Beaket-Choices: none, so that the check before the merge knows, and stop here.",
-  "- Draw them with node ${self} bundle - --ask, run alone, the bundle on standard input through a quoted heredoc (<<'BUNDLE'), one part per line, in the person's language: \"change: \" what the change does, in a few words; then for each choice \"choice: \" what was chosen, \"kind: \" one of data, schema, money, seen, outside, default, \"keep: \" the value chosen in a word or two, \"other: \" another way you weighed, only when there was one, \"why: \" your reason, and \"where: \" file:line. Put its \"card\" in your message exactly as printed, its \"where\" lines right under it as plain text, and call AskUserQuestion with its \"questions\" exactly as printed.",
+  "- Draw them with node ${self} bundle - --ask, run alone, the bundle on standard input through a quoted heredoc (<<'BUNDLE'), one part per line, in the person's language: \"change: \" what the change does, in a few words; then for each choice \"choice: \" what was chosen, \"kind: \" one of data, schema, money, seen, outside, default, \"keep: \" the value chosen in a word or two, \"other: \" another way you weighed, only when there was one, \"why: \" your reason, and \"where: \" file:line. Put its \"card\" in your message exactly as printed, its \"where\" lines right under it as plain text, and call AskUserQuestion with its \"questions\" exactly as printed. When it prints \"nextRound\", there are more choices hard to undo than one bundle asks: once these are answered, run it again with --round and that number, the same bundle on standard input, and ask that bundle the same way, until it prints no \"nextRound\". Every choice hard to undo is put to the author before the merge; only defaults and limits past the first four are left as you chose.",
   "- Apply each answer. Keep: change nothing. Change (to the other way, or as the notes say): change that part and check it again. Hand to the team: the part stays as you built it, with a comment in the code that it is temporary until the team answers, and the record below leaves the question open, so no separate hand is run (decisions/2026-11-08-agent-leaves-handed-part-untouched.md, changed 2026-11-11). A choice skipped is not answered: keep nothing for it.",
-  "- Keep the answers as one record for the change (decisions/2026-11-11-one-record-per-change.md), with no draft to confirm: run node ${self} bundle-record -, alone, with the same bundle on standard input through a quoted heredoc (<<'BUNDLE'), and in it \"title: \" what the change settled, in the person's language (\"~하기로 했어요\"), \"happened: \" what the change does, in two to four plain sentences, and under each choice \"answer: \" keep, other, change <how>, hand or skip, as the author answered (skip for one asked and not answered; none for one past the four asked), and \"note: \" the author's notes, in their words, when there are some. Put every choice in, the ones not asked too: the record says which the person chose and which you chose alone, and that is counted. No file name in it. Then find what it rests on and share it as the decision-record skill says. Put the record file in the same pull request, and at the top of the pull request's description a plain summary made from the record (decisions/2026-11-11-answers-in-the-pull-request.md).",
+  "- Keep the answers as one record for the change (decisions/2026-11-11-one-record-per-change.md), with no draft to confirm: run node ${self} bundle-record -, alone, with the same bundle on standard input through a quoted heredoc (<<'BUNDLE'), and in it \"title: \" what the change settled, in the person's language (\"~하기로 했어요\"), \"happened: \" what the change does, in two to four plain sentences, and under each choice \"answer: \" keep, other, change <how>, hand or skip, as the author answered (skip for one asked in any bundle and not answered; none for one never asked), and \"note: \" the author's notes, in their words, when there are some. Put every choice in, the ones not asked too: the record says which the person chose and which you chose alone, and that is counted. No file name in it. Then find what it rests on and share it as the decision-record skill says. Put the record file in the same pull request, and at the top of the pull request's description a plain summary made from the record (decisions/2026-11-11-answers-in-the-pull-request.md).",
   "- Before you open the pull request, run node ${self} gate, alone: the same check the repository's CI may run before the merge. It passes when the change's record says who chose what, when nothing hard to undo changed, or when a commit says Beaket-Choices: none; otherwise it lists what still needs the author's answer.",
 ];
 
@@ -1209,9 +1209,9 @@ function changeDiff(base) {
 }
 
 const BUNDLE_WORDS = {
-  ko: { badge: "AI가 정한 것", unit: "개", change: "이번 변경", ask: "AI가 혼자 고른 것이에요. 검토를 요청하기 전에 하나씩 답해 주세요.", other: "다른 길", why: "Claude가 고른 이유", rest: (n) => `나머지 ${n}개는 AI가 정한 대로 두었어요`, none: "이번 변경에서 확인할 선택은 없어요", keep: "그대로 둔다", keepNote: "AI가 고른 대로 두고, 확인했다고 남겨요", to: "바꾼다", toNote: "다른 길로 바꾸고, 그 부분을 다시 확인해요", change2: "바꾼다 (어떻게 바꿀지 메모에 적어 주세요)", change2Note: "메모대로 고치고, 그 부분을 다시 확인해요", hand: "지금 안 정하고 팀에 묻는다", handNote: `정할 사람에게 넘겨요. 답이 올 때까지 이 부분은 AI가 만든 대로 두고 임시라고 표시해요.`, where: "어디에 있나" },
-  ja: { badge: "AIが決めたこと", unit: "件", change: "今回の変更", ask: "AIがひとりで選んだことです。レビューを頼む前に、ひとつずつ答えてください。", other: "別の道", why: "Claudeが選んだ理由", rest: (n) => `残りの${n}件はAIが決めたままにしました`, none: "今回の変更に確かめる選択はありません", keep: "そのままにする", keepNote: "AIの選んだとおりにし、確かめたと残します", to: "変える", toNote: "別の道に変え、その部分をもう一度確かめます", change2: "変える（どう変えるかメモに書いてください）", change2Note: "メモのとおりに直し、その部分をもう一度確かめます", hand: "今は決めずチームに聞く", handNote: "決める人に回します。答えが出るまで、この部分はAIが作ったままにし、仮だと印をつけます。", where: "場所" },
-  en: { badge: "What the AI chose", unit: "", change: "This change", ask: "The AI chose these alone. Answer each before you ask for review.", other: "Other way", why: "Why Claude chose it", rest: (n) => `The other ${n} were left as the AI chose`, none: "No choice to check in this change", keep: "Keep it", keepNote: "Leave it as the AI chose, and note that you checked it", to: "Change to", toNote: "Change it to the other way, and check that part again", change2: "Change it (say how in the notes)", change2Note: "Change it as the notes say, and check that part again", hand: "Hand it to the team to decide", handNote: "Goes to the person who should decide. Until then the part stays as the AI built it, marked temporary.", where: "Where" },
+  ko: { badge: "AI가 정한 것", unit: "개", change: "이번 변경", ask: "AI가 혼자 고른 것이에요. 검토를 요청하기 전에 하나씩 답해 주세요.", other: "다른 길", why: "Claude가 고른 이유", rest: (n) => `나머지 ${n}개는 AI가 정한 대로 두었어요`, later: (n) => `되돌리기 어려운 ${n}개가 더 있어요. 이 답을 받은 다음 묶음에서 이어서 물어요`, round: (r) => `${r}번째 묶음이에요. 앞 묶음에 이어서 되돌리기 어려운 것을 마저 물어요.`, none: "이번 변경에서 확인할 선택은 없어요", keep: "그대로 둔다", keepNote: "AI가 고른 대로 두고, 확인했다고 남겨요", to: "바꾼다", toNote: "다른 길로 바꾸고, 그 부분을 다시 확인해요", change2: "바꾼다 (어떻게 바꿀지 메모에 적어 주세요)", change2Note: "메모대로 고치고, 그 부분을 다시 확인해요", hand: "지금 안 정하고 팀에 묻는다", handNote: `정할 사람에게 넘겨요. 답이 올 때까지 이 부분은 AI가 만든 대로 두고 임시라고 표시해요.`, where: "어디에 있나" },
+  ja: { badge: "AIが決めたこと", unit: "件", change: "今回の変更", ask: "AIがひとりで選んだことです。レビューを頼む前に、ひとつずつ答えてください。", other: "別の道", why: "Claudeが選んだ理由", rest: (n) => `残りの${n}件はAIが決めたままにしました`, later: (n) => `元に戻しにくいものがあと${n}件あります。この答えのあと、次の束で続けて聞きます`, round: (r) => `${r}つ目の束です。前の束に続けて、元に戻しにくいものを聞きます。`, none: "今回の変更に確かめる選択はありません", keep: "そのままにする", keepNote: "AIの選んだとおりにし、確かめたと残します", to: "変える", toNote: "別の道に変え、その部分をもう一度確かめます", change2: "変える（どう変えるかメモに書いてください）", change2Note: "メモのとおりに直し、その部分をもう一度確かめます", hand: "今は決めずチームに聞く", handNote: "決める人に回します。答えが出るまで、この部分はAIが作ったままにし、仮だと印をつけます。", where: "場所" },
+  en: { badge: "What the AI chose", unit: "", change: "This change", ask: "The AI chose these alone. Answer each before you ask for review.", other: "Other way", why: "Why Claude chose it", rest: (n) => `The other ${n} were left as the AI chose`, later: (n) => `${n} more hard to undo; they are asked in the next bundle, after these answers`, round: (r) => `Bundle ${r}: the rest of what is hard to undo, after the one before.`, none: "No choice to check in this change", keep: "Keep it", keepNote: "Leave it as the AI chose, and note that you checked it", to: "Change to", toNote: "Change it to the other way, and check that part again", change2: "Change it (say how in the notes)", change2Note: "Change it as the notes say, and check that part again", hand: "Hand it to the team to decide", handNote: "Goes to the person who should decide. Until then the part stays as the AI built it, marked temporary.", where: "Where" },
 };
 
 // The bundle as lines, one part per line, as a card is: change:, then per choice choice:, kind:, keep:, other:, why:, where:.
@@ -1251,34 +1251,52 @@ function checkBundle(bundle) {
 
 // What the session shows: the bundle as a box for its message, the where lines under it, and one question per
 // choice for AskUserQuestion, hardest to undo first, four at most.
-function bundleQuestion(bundle, width = 72) {
+// The rounds the bundle is asked in, as indexes of its choices hardest to undo first: the first four, then every
+// remaining choice hard to undo, four a round (AskUserQuestion takes four questions at a time). A default or a limit
+// past the first four is not asked: the AI chose it alone, and the record says so.
+const sortedChoices = (bundle) => {
+  const order = KINDS.map((k) => k.key);
+  return bundle.items.map((i) => ({ ...i, kind: kindOf(i.kind).key })).sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+};
+function bundleRounds(items) {
+  const rounds = [items.slice(0, 4).map((_, i) => i)];
+  const more = items.map((it, i) => i).filter((i) => i >= 4 && HARD.has(items[i].kind));
+  for (let i = 0; i < more.length; i += 4) rounds.push(more.slice(i, i + 4));
+  return rounds;
+}
+
+function bundleQuestion(bundle, width = 72, round = 1) {
   const lang = BUNDLE_WORDS[bundle.lang] ? bundle.lang : textLanguage(`${bundle.change} ${bundle.items.map((i) => i.choice).join(" ")}`);
   const w = BUNDLE_WORDS[lang];
   const kept = CARD_WORDS[lang].kept;
-  const order = KINDS.map((k) => k.key);
-  const items = bundle.items.map((i) => ({ ...i, kind: kindOf(i.kind).key })).sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+  const items = sortedChoices(bundle);
   if (!items.length) return { card: w.none, where: [], questions: [] };
-  const asked = items.slice(0, 4);
+  const rounds = bundleRounds(items);
+  if (!Number.isInteger(round) || round < 1 || round > rounds.length) throw new Error(`This bundle is asked in ${rounds.length} round(s); --round takes 1${rounds.length > 1 ? ` to ${rounds.length}` : ""}.`);
+  const asked = rounds[round - 1].map((i) => ({ ...items[i], n: i + 1 }));
+  const later = rounds.slice(round).flat().length;
+  const notAsked = items.length - rounds.flat().length;
   const inner = width - 4;
   const body = [];
   const text = (s, indent = 0) => wrapTo(s, inner - indent).forEach((l) => body.push(`${" ".repeat(indent)}${l}`));
   text(`${w.change} · ${bundle.change}`);
-  text(w.ask);
-  asked.forEach((item, n) => {
+  text(round > 1 ? w.round(round) : w.ask);
+  asked.forEach((item) => {
     body.push("");
     const head = wrapTo(`${item.choice} · ${kindOf(item.kind)[lang]}`, inner - 3);
-    head.forEach((l, i) => body.push(`${i ? "   " : `${n + 1}  `}${l}`));
+    head.forEach((l, i) => body.push(`${i ? "   " : `${String(item.n).padEnd(2)} `}${l}`));
     if (item.other) text(`${w.other} · ${item.other}`, 3);
     if (item.why) text(`${w.why} · ${item.why}`, 3);
   });
-  if (items.length > asked.length) (body.push(""), text(w.rest(items.length - asked.length)));
+  if (later) (body.push(""), text(w.later(later)));
+  if (notAsked && !later) (body.push(""), text(w.rest(notAsked)));
   const count = `${items.length}${w.unit}`;
   const top = ` ╭─ ${w.badge} · ${count} ${"─".repeat(Math.max(4, inner - widthOf(w.badge) - widthOf(count) - 5))}`;
   const card = ["```diff", top, ...body.map((l) => ` │ ${l}`.replace(/\s+$/, "")), " │", ` ╰─ ${kept}`, "```"].join("\n");
-  const where = items.filter((i) => i.where).map((i) => `${items.indexOf(i) + 1} · ${i.where}`);
-  const questions = asked.map((item, n) => ({
-    question: `${n + 1}. ${item.choice}\n${kindOf(item.kind)[lang]}${item.keep ? ` · ${item.keep}` : ""}`,
-    header: [...`${w.badge} ${n + 1}`].slice(0, 12).join(""),
+  const where = asked.filter((i) => i.where).map((i) => `${i.n} · ${i.where}`);
+  const questions = asked.map((item) => ({
+    question: `${item.n}. ${item.choice}\n${kindOf(item.kind)[lang]}${item.keep ? ` · ${item.keep}` : ""}`,
+    header: [...`${w.badge} ${item.n}`].slice(0, 12).join(""),
     multiSelect: false,
     options: [
       { label: item.keep ? `${w.keep} (${item.keep})` : w.keep, description: w.keepNote },
@@ -1287,7 +1305,7 @@ function bundleQuestion(bundle, width = 72) {
       { label: w.hand, description: w.handNote },
     ],
   }));
-  return { card, where: where.length ? [`${w.where}`, ...where] : [], questions };
+  return { card, where: where.length ? [`${w.where}`, ...where] : [], questions, round, rounds: rounds.length, ...(later ? { nextRound: round + 1 } : {}) };
 }
 
 // --- A question handed to the team (beaket/beaket#3179) ---
@@ -1362,7 +1380,8 @@ const tallyLine = (c) => `${c.choices} choice(s): the person ${c.person}, the AI
 // The record of a change's bundle, from the bundle and the author's answers (decisions/2026-11-11-one-record-per-change.md
 // in beaket/beaket), written by the script so that every choice gets its Who chose line: each "choice:" may carry
 // "answer: keep", "answer: other", "answer: change <how>", "answer: hand" or "answer: skip", and "note: " the author's
-// words. A choice past the four asked with no answer was never asked: the AI chose it alone, and the record says so.
+// words. A choice in no round of the bundle (a default or a limit past the first four) was never asked: the AI chose it
+// alone, and the record says so; one asked in a round and not answered was skipped.
 const RECORD_WORDS = {
   ko: { decided: "결정", ask: "AI가 혼자 고른 것을 검토 전에 하나씩 확인했어요.", other: "다른 길", kept: (k) => `그대로 둬요${k ? ` (${k})` : ""}`, toOther: (o) => `${o}(으)로 바꿔요`, changed: (h) => `바꿔요: ${h}`, handed: "팀에 물어요. 답이 올 때까지 AI가 만든 대로 두고 임시라고 표시해요", skipped: "답하지 않아서 AI가 고른 대로 뒀어요", notAsked: "묻지 않고 AI가 고른 대로 뒀어요", noWhy: (n) => (n ? `${n}은(는) 이유를 말하지 않았어요.` : "이유는 말하지 않았어요."), details: "아래는 AI가 읽는 부분이에요. 누가 정했나는 Beaket 스크립트가 써요." },
   ja: { decided: "決定", ask: "AIがひとりで選んだことを、レビューの前にひとつずつ確かめました。", other: "別の道", kept: (k) => `そのままにする${k ? `（${k}）` : ""}`, toOther: (o) => `${o}に変える`, changed: (h) => `変える: ${h}`, handed: "チームに聞く。答えが出るまで AI が作ったままにし、仮だと印をつける", skipped: "答えがなく、AIの選んだままにした", notAsked: "聞かずに AI の選んだままにした", noWhy: (n) => (n ? `${n}は理由を言わなかった。` : "理由は言わなかった。"), details: "ここから下は AI が読む部分です。誰が決めたかは Beaket のスクリプトが書きます。" },
@@ -1392,13 +1411,13 @@ function bundleRecord(bundle, { by, today = new Date().toISOString().slice(0, 10
   const lang = BUNDLE_WORDS[bundle.lang] ? bundle.lang : textLanguage(`${bundle.title} ${bundle.change} ${bundle.items.map((i) => i.choice).join(" ")}`);
   const w = RECORD_WORDS[lang];
   const h = (key) => `## ${term(key, lang)}`;
-  const order = KINDS.map((k) => k.key);
-  const items = bundle.items.map((i) => ({ ...i, kind: kindOf(i.kind).key })).sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+  const items = sortedChoices(bundle);
+  const asked = new Set(bundleRounds(items).flat());
   const settled = items.map((item, n) => {
     const said = (item.answer ?? "").trim();
     const [verb, ...more] = said.split(/\s+/);
     const how = more.join(" ").trim();
-    if (!said) return { item, who: "ai", how: n < 4 ? "skipped" : "not asked", words: n < 4 ? w.skipped : w.notAsked };
+    if (!said) return { item, who: "ai", how: asked.has(n) ? "skipped" : "not asked", words: asked.has(n) ? w.skipped : w.notAsked };
     if (/^(keep|kept)$/i.test(verb)) return { item, who: "person", how: "kept", words: w.kept(item.keep) };
     if (/^other$/i.test(verb)) {
       if (!item.other) throw new Error(`choice "${item.choice}": "answer: other" needs an "other:" line, the other way.`);
@@ -2227,12 +2246,13 @@ try {
   } else if (cmd === "bundle") {
     // Draw the bundle of what the AI chose (beaket/beaket#3238); --ask adds AskUserQuestion's input.
     const args = [sub, ...rest].filter((a) => a !== undefined);
-    const source = args.find((a) => !a.startsWith("--"));
+    const source = args.find((a, i) => !a.startsWith("--") && args[i - 1] !== "--round");
     const text = !source || source === "-" ? readFileSync(0, "utf8") : readFileSync(source, "utf8");
     const bundle = parseAnswered(text);
     checkBundle(bundle);
     if (!folderTeam().config) useLocalWords();
-    const out = bundleQuestion(bundle);
+    const at = args.indexOf("--round");
+    const out = bundleQuestion(bundle, 72, at >= 0 ? Number(args[at + 1]) : 1);
     if (args.includes("--ask")) console.log(JSON.stringify(out, null, 2));
     else console.log([out.card.replace(/^```diff\n|\n```$/g, ""), ...out.where].join("\n"));
   } else if (cmd === "bundle-rule") {
