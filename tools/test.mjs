@@ -168,6 +168,12 @@ test("a second bundle asks the choices hard to undo past the first four; default
     "- ai · bundle · default · not asked · 다시 시도는 5번까지 해요",
   ]);
   assert.match(r.run(["bundle-rule"]).out, /--round/);
+
+  // "answer: none" on a choice never asked, as a real session wrote it, is the same as no answer line.
+  const withNone = answered.replace("kind: default\n", "kind: default\nanswer: none\n");
+  const other = repo();
+  assert.equal(other.run(["bundle-record", "-"], withNone).code, 0);
+  assert.match(other.read(other.records()[0]), /^- ai · bundle · default · not asked · 기다리는 시간을 3초로 해요$/m);
 });
 
 const CARDLESS4 = `change: 작은 변경
