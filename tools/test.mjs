@@ -97,7 +97,9 @@ test("bundle-record keeps who chose each choice: asked and answered, skipped, no
   assert.equal(out.code, 0, out.err);
   const [file] = r.records();
   const text = r.read(file);
-  assert.match(file, /^\d{4}-\d{2}-\d{2}-주문을-파일에-저장하기로-했어요\.md$/);
+  assert.match(file, /^\d{4}-\d{2}-\d{2}-주문을-파일에-저장하기로\.md$/);
+  // A long title still makes a short file name.
+  assert.ok(file.length <= "2026-12-03-".length + 24 + ".md".length);
   assert.match(text, /^- Decided by: 박서연$/m);
   assert.match(text, /^## 누가 정했나$/m);
   // Hardest to undo first, as the bundle asks them: data, data, money, seen; then outside, in the second bundle.
@@ -115,6 +117,7 @@ test("bundle-record keeps who chose each choice: asked and answered, skipped, no
   assert.match(text, /^## 아직 안 정한 것\n- 가격을 1200원으로 해요$/m);
   assert.match(text, /^- 주문을 서버 파일에 저장해요: 나중에 옮기기 싫어요$/m);
   assert.doesNotMatch(text, /store\.js/, "no file name in the record");
+  assert.doesNotMatch(text, /은\(는\)/, "no particle right after a name");
   assert.match(out.out, /hard to undo: 5 choice\(s\): the person 2, the AI alone 2, handed to the team 1 \(40% /);
 });
 
@@ -160,6 +163,8 @@ test("a second bundle asks the choices hard to undo past the first four; default
   // Every choice answered keep but the fifth, asked in the second bundle and not answered.
   const answered = MANY.replace(/(choice: 선택 (\d)\nkind: \w+\nkeep: 이대로)/g, (all, _, n) => (n === "5" ? all : `${all}\nanswer: keep`));
   assert.equal(r.run(["bundle-record", "-"], answered).code, 0);
+  // No note: the reason line names who chose with no particle right after the name.
+  assert.match(r.read(r.records()[0]), /^## 왜\n이유는 따로 말하지 않았어요 \(고른 사람: 박서연\)\.$/m);
   const trail = r.read(r.records()[0]).split("## 누가 정했나\n")[1].trim().split("\n");
   assert.deepEqual(trail.slice(4), [
     "- person · bundle · seen · kept · 선택 4",
@@ -184,6 +189,16 @@ kind: money
 choice: 셋
 kind: default
 `;
+
+test("a long title makes a short file name, with the date", () => {
+  const r = repo();
+  const long = BUNDLE.replace(/^title: .*$/m, "title: 주문 핵심 흐름을 메모리 저장, 원 단위 정수 금액, 배송 전 취소로 만들기로 했어요");
+  assert.equal(r.run(["bundle-record", "-"], long).code, 0);
+  assert.match(r.records()[0], /^\d{4}-\d{2}-\d{2}-주문-핵심-흐름을\.md$/);
+  // The same words again the same day get -2, not the first file.
+  assert.equal(r.run(["bundle-record", "-"], long).code, 0);
+  assert.ok(r.records().some((f) => /-주문-핵심-흐름을-2\.md$/.test(f)));
+});
 
 test("bundle-record refuses what it cannot keep", () => {
   const r = repo();
@@ -277,7 +292,7 @@ test("next, close and reopen work on decisions/ without a team", () => {
   assert.equal(r.run(["close", "1", "가격은", "이미", "정해졌어요"]).code, 0);
   assert.match(r.run(["next"]).out, /Nothing is left to decide/);
   const [file] = r.records();
-  assert.match(r.read(file), /^## 답한 것\n- \d{4}-\d{2}-\d{2}-주문을-파일에-저장하기로-했어요: 가격을 1200원으로 해요$/m);
+  assert.match(r.read(file), /^## 답한 것\n- \d{4}-\d{2}-\d{2}-주문을-파일에-저장하기로: 가격을 1200원으로 해요$/m);
   const re = r.run(["reopen", file, "가격을", "1200원으로", "해요"]);
   assert.equal(re.code, 0, re.err);
   assert.equal(JSON.parse(r.run(["next"]).out.replace(/^[^{]*/, "")).item, "가격을 1200원으로 해요");

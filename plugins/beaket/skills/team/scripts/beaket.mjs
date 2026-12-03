@@ -1383,7 +1383,7 @@ const tallyLine = (c) => `${c.choices} choice(s): the person ${c.person}, the AI
 // words. A choice in no round of the bundle (a default or a limit past the first four) was never asked: the AI chose it
 // alone, and the record says so; one asked in a round and not answered was skipped.
 const RECORD_WORDS = {
-  ko: { decided: "결정", ask: "AI가 혼자 고른 것을 검토 전에 하나씩 확인했어요.", other: "다른 길", kept: (k) => `그대로 둬요${k ? ` (${k})` : ""}`, toOther: (o) => `${o}(으)로 바꿔요`, changed: (h) => `바꿔요: ${h}`, handed: "팀에 물어요. 답이 올 때까지 AI가 만든 대로 두고 임시라고 표시해요", skipped: "답하지 않아서 AI가 고른 대로 뒀어요", notAsked: "묻지 않고 AI가 고른 대로 뒀어요", noWhy: (n) => (n ? `${n}은(는) 이유를 말하지 않았어요.` : "이유는 말하지 않았어요."), details: "아래는 AI가 읽는 부분이에요. 누가 정했나는 Beaket 스크립트가 써요." },
+  ko: { decided: "결정", ask: "AI가 혼자 고른 것을 검토 전에 하나씩 확인했어요.", other: "다른 길", kept: (k) => `그대로 둬요${k ? ` (${k})` : ""}`, toOther: (o) => `${o}(으)로 바꿔요`, changed: (h) => `바꿔요: ${h}`, handed: "팀에 물어요. 답이 올 때까지 AI가 만든 대로 두고 임시라고 표시해요", skipped: "답하지 않아서 AI가 고른 대로 뒀어요", notAsked: "묻지 않고 AI가 고른 대로 뒀어요", noWhy: (n) => (n ? `이유는 따로 말하지 않았어요 (고른 사람: ${n}).` : "이유는 따로 말하지 않았어요."), details: "아래는 AI가 읽는 부분이에요. 누가 정했나는 Beaket 스크립트가 써요." },
   ja: { decided: "決定", ask: "AIがひとりで選んだことを、レビューの前にひとつずつ確かめました。", other: "別の道", kept: (k) => `そのままにする${k ? `（${k}）` : ""}`, toOther: (o) => `${o}に変える`, changed: (h) => `変える: ${h}`, handed: "チームに聞く。答えが出るまで AI が作ったままにし、仮だと印をつける", skipped: "答えがなく、AIの選んだままにした", notAsked: "聞かずに AI の選んだままにした", noWhy: (n) => (n ? `${n}は理由を言わなかった。` : "理由は言わなかった。"), details: "ここから下は AI が読む部分です。誰が決めたかは Beaket のスクリプトが書きます。" },
   en: { decided: "Decision", ask: "Each choice the AI made alone, checked one by one before review.", other: "other way", kept: (k) => `Kept${k ? ` (${k})` : ""}`, toOther: (o) => `Changed to ${o}`, changed: (h) => `Changed: ${h}`, handed: "Handed to the team; until it answers, the part stays as the AI built it, marked temporary", skipped: "Not answered, so left as the AI chose", notAsked: "Not asked; left as the AI chose", noWhy: (n) => (n ? `${n} gave no reason.` : "No reason was given."), details: "What follows is for agents. Who chose is written by Beaket's script." },
 };
@@ -1479,7 +1479,9 @@ function branchBase(base) {
 
 // A handed question's file name (0.24, with or without a team): a title in Korean, Japanese or any script keeps its
 // own letters (NFC, so that macOS and Linux write the same name), cut to 60 characters, not to a random handed-xxxx.
-const slugOf = (title) => Array.from(title.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "")).slice(0, 60).join("").replace(/-+$/, "");
+// A record's file name is the date and the title's first three words, at most 24 characters (0.25: a whole title made
+// names too long to read in a pull request's file list); a second record of the same day and words gets -2.
+const slugOf = (title) => Array.from(title.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "").split("-").slice(0, 3).join("-")).slice(0, 24).join("").replace(/-+$/, "");
 
 // A new file under decisions/ of the folder's repository (the marker's folder), never over one that is there.
 function newRecordFile(marker, today, slug) {
