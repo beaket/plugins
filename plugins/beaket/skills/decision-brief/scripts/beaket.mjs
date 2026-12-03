@@ -1155,11 +1155,38 @@ function lineKind(file, line) {
 // console output, a Map's or a canvas's own methods, a comment. So the gate leaves out files that only run on a
 // developer's machine (scripts, tools, docs, previews, build and test helpers), comment lines and console output
 // (a logger still counts), and reads .save( .put( .insert( .upsert( .delete( only on a store-like receiver or after
-// await. A file write, a path from the environment, a schema, money and the rest stay as the bundle reads them.
+// await, and a dependency file's line only for a package that is new to the file, not a version change. A file write,
+// a path from the environment, a schema, money and the rest stay as the bundle reads them.
 const DEV_FILE = /(^|\/)(scripts?|tools?|docs?|examples?|bench(marks?)?|fixtures?)\/|(^|\/)[\w.-]*(preview|test-?kit|test-?utils?)[\w.-]*\.(m?[jt]sx?|cjs|py)$|(^|\/)(build|[\w-]+\.config)\.(m?[jt]s|cjs)$/i;
 const COMMENT_LINE = /^\s*(\/\/|\/\*|\*|<!--|#(\s|$)|--\s)/;
 const STORE_CALL = /([\w$.\]\)]+)\.(insert|upsert|save|put|delete)\s*\(/gi;
 const STORE_LIKE = /\b(db|database|repo\w*|repository|model|collection|table|store|storage|client|prisma|knex|supabase|firestore|redis|s3|bucket|bigquery|kv)\b/i;
+// A dependency already listed whose version changed is not a new outside service (a version bump, as dependabot opens):
+// the gate counts a line of a dependency file only for a package name the diff did not also remove from that file.
+const DEP_NAME = /^\s*["']?([@\w./-]+)["']?\s*[:=]/;
+function removedDeps(diff) {
+  const out = new Map();
+  let file = null;
+  for (const raw of diff.split("\n")) {
+    if (raw.startsWith("--- ")) {
+      file = raw.slice(4).replace(/^a\//, "").trim();
+      continue;
+    }
+    if (raw.startsWith("+++ ")) {
+      const to = raw.slice(4).replace(/^b\//, "").trim();
+      if (to !== "/dev/null") file = to;
+      continue;
+    }
+    if (!file || !DEPS_FILE.test(file) || !raw.startsWith("-")) continue;
+    const name = DEP_NAME.exec(raw.slice(1))?.[1];
+    if (name) out.set(file, (out.get(file) ?? new Set()).add(name));
+  }
+  return out;
+}
+const gateKindOf = (diff) => {
+  const removed = removedDeps(diff);
+  return (file, line) => (DEPS_FILE.test(file) && removed.get(file)?.has(DEP_NAME.exec(line)?.[1]) ? null : gateKind(file, line));
+};
 function gateKind(file, line) {
   if (DEV_FILE.test(file) || COMMENT_LINE.test(line)) return null;
   let rest = line.replace(/\bconsole\.(log|info|warn|error|debug)\s*\(/g, "(");
@@ -2231,7 +2258,8 @@ try {
     const from = branchBase(at >= 0 ? args[at + 1] : undefined);
     const git = (...a) => execFileSync("git", ["-c", "core.quotepath=off", ...a], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
     const root = git("rev-parse", "--show-toplevel").trim();
-    const hits = choicesOf(changeDiff(from), gateKind);
+    const diff = changeDiff(from);
+    const hits = choicesOf(diff, gateKindOf(diff));
     const hard = hits.filter((h) => HARD.has(h.kind));
     const changed = [...git("diff", "--name-only", "--diff-filter=AM", from, "--", "decisions/").split("\n"), ...git("ls-files", "--others", "--exclude-standard", "--", "decisions/").split("\n")]
       .filter((f) => f.endsWith(".md") && existsSync(join(root, f)))

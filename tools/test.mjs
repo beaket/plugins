@@ -296,6 +296,24 @@ test("gate leaves out developer-only files, comments, console output and a Map's
   assert.match(fail.out, /data\s+src\/orders\.ts:1/);
 });
 
+test("gate counts a new package, not a version change of one already listed", () => {
+  const r = repo();
+  writeFileSync(join(r.dir, "package.json"), '{\n  "devDependencies": {\n    "typescript-eslint": "^8.73.0",\n    "vitest": "^5.1.0"\n  }\n}\n');
+  r.git("add", "-A");
+  r.git("commit", "-qm", "deps");
+  r.git("checkout", "-qb", "bump");
+  writeFileSync(join(r.dir, "package.json"), '{\n  "devDependencies": {\n    "typescript-eslint": "^8.74.0",\n    "vitest": "^5.2.0"\n  }\n}\n');
+  r.git("commit", "-qam", "bump");
+  const bump = r.run(["gate", "--base", "work"]);
+  assert.equal(bump.code, 0, bump.out);
+  writeFileSync(join(r.dir, "package.json"), '{\n  "devDependencies": {\n    "typescript-eslint": "^8.74.0",\n    "stripe": "^18.0.0",\n    "vitest": "^5.2.0"\n  }\n}\n');
+  r.git("commit", "-qam", "add stripe");
+  const added = r.run(["gate", "--base", "work"]);
+  assert.equal(added.code, 1, added.out);
+  assert.match(added.out, /outside\s+package\.json:4/);
+  assert.doesNotMatch(added.out, /typescript-eslint/);
+});
+
 test("gate writes its verdict to the GitHub step summary", () => {
   const r = repo();
   work(r);
