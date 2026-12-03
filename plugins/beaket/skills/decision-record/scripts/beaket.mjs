@@ -20,7 +20,9 @@
 // Without a team (0.24), nothing here connects to a server: in a repository with a decisions/ folder, the SessionStart
 // hooks list its records and give the same rules for a choice, the bundle and plain words, and `card`, `bundle`,
 // `choices` and `hand` work on this machine alone; a record is shared as the code is, by committing it. A team is a
-// beta the person turns on with `team create` or `team join`.
+// beta the person turns on with `team create` or `team join`. From 0.25, `next`, `close` and `reopen` read and write that
+// decisions/ folder too, every record of a choice says who chose it (Who chose), `tally` counts those lines, and `gate`
+// checks before the merge, in a repository's CI, that a change with a choice hard to undo carries that record.
 //
 // The folder chooses the team, not the machine: a repository names its team in .beaket/team, and only
 // after the person trusted that file here (team use) does any command read or write that team. No file,
@@ -40,13 +42,17 @@
 //   node beaket.mjs read --all                   every record of the last pull, opened
 //   node beaket.mjs search <words>               the lines of the team's records that hold these words
 //   node beaket.mjs index                        list the team's newest records
-//   node beaket.mjs next [n]                     the one thing left to decide in the team's records, as the page's first screen shows it; n for the one after
+//   node beaket.mjs next [n]                     the one thing left to decide in the team's records, as the page's first screen shows it; n for the one after; without a team, in decisions/
 //   node beaket.mjs verify                       the SHA-256 of this script, and whether every copy of it in the plugin is the same
 //   node beaket.mjs card <file | - | json> [--ask] [--width N]   draw the card for a choice; --ask prints the card for the session's message and the question with options for Claude Code
 //   node beaket.mjs choices [--base REF | -]       the changed lines of the kinds people care about (data, database structure, money, what customers see, outside services, defaults), from the diff against where the branch started; - reads a diff on standard input
-//   node beaket.mjs bundle <file | -> [--ask]      draw the bundle of what the AI chose, for the author to answer before review; --ask prints it with one question per choice for Claude Code
-//   node beaket.mjs hand <file | - | json> [--to <name>] [--dry]   hand a card's question to the team (beaket/beaket#3179): write it as a record left to decide, with no answer, share it, and the first screen offers it; --to names who should answer first; --dry writes the file and shares nothing; without a team, it only writes the file to decisions/
-//   node beaket.mjs close <n> <why...>           close the thing to decide `next n` shows, with one line saying it no longer needs deciding; the line stays on its record, and the first screen offers it no more
+//   node beaket.mjs bundle <file | -> [--ask] [--round N] draw the bundle of what the AI chose, for the author to answer before review; --ask prints it with one question per choice for Claude Code; past four choices hard to undo, it prints nextRound, and --round 2 asks the rest
+//   node beaket.mjs bundle-record <file | ->       keep the bundle's answers as one record for the change, with a Who chose line per choice: the person, the AI alone, or handed (0.25)
+//   node beaket.mjs trail <file> card <kind>       note in a record kept from a card that the person chose it (Who chose, 0.25)
+//   node beaket.mjs tally [folder] [--since D] [--until D] [--json]   count the Who chose lines: the share of choices hard to undo the person settled before the merge
+//   node beaket.mjs gate [--base REF]              for CI before the merge: exit 1 when the branch changed something hard to undo and no record says who chose it
+//   node beaket.mjs hand <file | - | json> [--to <name>] [--dry]   hand a card's question to the team (beaket/beaket#3179): write it as a record left to decide, with no answer, share it, and the first screen offers it; --to names who should answer first; --dry writes the file and shares nothing; without a team, it only writes the file to decisions/; a card with a kind gets a Who chose line, handed
+//   node beaket.mjs close <n> <why...>           close the thing to decide `next n` shows, with one line saying it no longer needs deciding; the line stays on its record, and the first screen offers it no more; without a team, in decisions/
 //   node beaket.mjs reopen <file | id> <item words...>   reopen a thing to decide closed on that record; a line says so, and the first screen offers it again
 //   node beaket.mjs session-start [--json]       for the SessionStart hook: pull, then print the index and the rules, the card for a choice included (--json for GitHub Copilot);
 //                                                without a team, the index of the repository's decisions/ and the same rules, with nothing sent anywhere (0.24)
@@ -725,6 +731,7 @@ const TERMS = {
   "revisit": { "heading": true, "ko": "다시 볼 때", "en": "Revisit when", "ja": "見直すとき" },
   "sources": { "heading": true, "ko": "출처", "en": "Sources", "ja": "ソース" },
   "answers": { "heading": true, "ko": "답한 것", "en": "Answers", "ja": "答えたこと" },
+  "whoChose": { "heading": true, "ko": "누가 정했나", "en": "Who chose", "ja": "誰が決めたか" },
   "changeLog": { "heading": true, "ko": "변경", "en": "Changes", "ja": null, "old": { "ko": [["변경 기록", "read"]] } }
 };
 
@@ -773,7 +780,20 @@ const pageMeta = (text) => {
 };
 
 async function openItems(config, today = new Date().toISOString().slice(0, 10), me = personName([])) {
-  const all = (await cachedRecords(config)).map((r) => {
+  return openItemsOf(await cachedRecords(config), today, me);
+}
+
+// Without a team (0.25): the records of the repository's decisions/, read where they are, each named by its file name
+// without .md, which is what an Answers line of another record names it by. A private record is never read.
+function localRecords(dir) {
+  return readdirSync(dir)
+    .filter((f) => f.endsWith(".md"))
+    .map((f) => ({ id: basename(f, ".md"), name: f, text: readFileSync(join(dir, f), "utf8"), at: statSync(join(dir, f)).mtime }))
+    .filter((r) => !PRIVATE.test(r.text));
+}
+
+function openItemsOf(records, today = new Date().toISOString().slice(0, 10), me = personName([])) {
+  const all = records.map((r) => {
     const meta = pageMeta(r.text);
     const date = meta.decidedOn ?? day(line(r.text, ["Date", "날짜", "日付"])) ?? headOf(r.text).day ?? r.at.toISOString().slice(0, 10);
     const review = meta.remindedOn ? null : (meta.remindOn ?? day(line(r.text, ["Review by", "다시 볼 날", "見直す日"])) ?? null);
@@ -829,15 +849,16 @@ const PLAIN_WORDS = [
 // The rule for a choice, given by session-start: with a team, the answer is shared with it; without one (0.24), it is
 // kept as a record in the repository's decisions/ and goes in the same pull request.
 const cardRule = (local) =>
-  `Before you change anything for a request, find what it leaves open that the person or their team would want to answer, not you: who receives or sees something, what customers are shown, sent or charged, what it costs or adds to run, what is kept or dropped, what someone else must do. Stop before the first change and put it to the person as a card only when it is hard to undo once built (what is stored, sent or deleted, a database's structure, money, what customers are shown) or costs money to run; choose the rest yourself, build it, and put it in the bundle at the end of the work (decisions/2026-11-11-ai-choices-as-cards-at-end-of-work.md in beaket/beaket). A choice only about how the code is written, which nobody outside the code would notice, is yours: make it and go on. When the person must choose something that changes what gets built or written (two or more options, or a recommendation they take or turn down), put it to them as a card that a teammate who was not in this conversation can read, a person on the business side included, in the person's language. One choice per card; two choices are two cards. No file names, spec claim IDs, table, function or tool names: say what the thing does ("the server's database", not "D1 rows"). Name each option by what it does, never "the middle one" or "option 2". Draw it with the plugin's script, run alone, never chained: node ${self} card - --ask, with the card on standard input through a quoted heredoc (<<'CARD'), one part per line, in the person's language, never as JSON, whose braces Claude Code asks about every time: "title: " the decision to make, in one line, asked as a question; "happened: " what happened, in two to four plain sentences, on one line; "question: " the choice, as one question; for each of two to four options, "option: " what it does, then a line "+ " for each thing it gets and "- " for each thing it costs; "recommend: " the name of the option you recommend, as written on its option line; "why: " why; and "open: " for each thing that stays open whichever is chosen, when there is something. The script draws every card the same way, marks the recommendation as yours and adds the last line saying that the answer is kept as ${local ? "a decision record in the repository" : "a team decision"}; it refuses a card that breaks these rules and says why, so fix the words and run it again. It prints JSON; when it has "notes", read them first, draw the card again if a note names what you meant, and never show the notes to the person. Put its "card" in your message exactly as printed, the code block marked diff included, which colors gains and costs in the person's own theme, and right after it call AskUserQuestion with its "questions" exactly as printed, which shows each option's gains and costs beside the options while the person moves through them with the arrow keys. Where no tool to ask a question with options is available, run it without --ask and put what it prints in a fenced code block. An answer that selects no option (notes only) is not a choice: answer what the notes say and put the question again. A question that only clarifies the request (which file, which branch), a go-ahead, a correction of your work or a question of fact is not a card. Answering the card with a choice is the consent to keep it: say in one line what changes, as the plain-words rules say, then keep it at once with the decision-record skill, from the card and the answer (the option chosen without its recommendation mark, and the notes they added as their words), with no offer and no draft to confirm, and say in one line where it was written and ${local ? "that it goes in the same pull request as the change" : "that it was shared"}. If they answer with a question, answer it and put the card again. The question's last option hands the question to the team: when they pick it, run node ${self} hand - with the same card on standard input (add --to <name> when they say who should answer), say in one line where it was written and ${local ? "that it is left open in the repository's decision records, to go in the same pull request" : "that the team's To do (할 일) now offers it"}, and leave the part of the work that hangs on it untouched: finish the rest, say what was left out and that it waits on this thing to decide, and neither build it provisionally nor assume an answer.`;
+  `Before you change anything for a request, find what it leaves open that the person or their team would want to answer, not you: who receives or sees something, what customers are shown, sent or charged, what it costs or adds to run, what is kept or dropped, what someone else must do. Stop before the first change and put it to the person as a card only when it is hard to undo once built (what is stored, sent or deleted, a database's structure, money, what customers are shown) or costs money to run; choose the rest yourself, build it, and put it in the bundle at the end of the work (decisions/2026-11-11-ai-choices-as-cards-at-end-of-work.md in beaket/beaket). A choice only about how the code is written, which nobody outside the code would notice, is yours: make it and go on. When the person must choose something that changes what gets built or written (two or more options, or a recommendation they take or turn down), put it to them as a card that a teammate who was not in this conversation can read, a person on the business side included, in the person's language. One choice per card; two choices are two cards. No file names, spec claim IDs, table, function or tool names: say what the thing does ("the server's database", not "D1 rows"). Name each option by what it does, never "the middle one" or "option 2". Draw it with the plugin's script, run alone, never chained: node ${self} card - --ask, with the card on standard input through a quoted heredoc (<<'CARD'), one part per line, in the person's language, never as JSON, whose braces Claude Code asks about every time: "title: " the decision to make, in one line, asked as a question; "happened: " what happened, in two to four plain sentences, on one line; "question: " the choice, as one question; for each of two to four options, "option: " what it does, then a line "+ " for each thing it gets and "- " for each thing it costs; "recommend: " the name of the option you recommend, as written on its option line; "why: " why; "open: " for each thing that stays open whichever is chosen, when there is something; and "kind: " what the choice is about, one of data (stored, sent or logged), schema (a database's structure), money, seen (what customers see), outside (an outside service), default (a default or a limit), or other. The script draws every card the same way, marks the recommendation as yours and adds the last line saying that the answer is kept as ${local ? "a decision record in the repository" : "a team decision"}; it refuses a card that breaks these rules and says why, so fix the words and run it again. It prints JSON; when it has "notes", read them first, draw the card again if a note names what you meant, and never show the notes to the person. Put its "card" in your message exactly as printed, the code block marked diff included, which colors gains and costs in the person's own theme, and right after it call AskUserQuestion with its "questions" exactly as printed, which shows each option's gains and costs beside the options while the person moves through them with the arrow keys. Where no tool to ask a question with options is available, run it without --ask and put what it prints in a fenced code block. An answer that selects no option (notes only) is not a choice: answer what the notes say and put the question again. A question that only clarifies the request (which file, which branch), a go-ahead, a correction of your work or a question of fact is not a card. Answering the card with a choice is the consent to keep it: say in one line what changes, as the plain-words rules say, then keep it at once with the decision-record skill, from the card and the answer (the option chosen without its recommendation mark, and the notes they added as their words), with no offer and no draft to confirm, then run node ${self} trail <the record's file> card <the card's kind>, alone, which notes in the record that the person chose it, and say in one line where it was written and ${local ? "that it goes in the same pull request as the change" : "that it was shared"}. If they answer with a question, answer it and put the card again. The question's last option hands the question to the team: when they pick it, run node ${self} hand - with the same card on standard input (add --to <name> when they say who should answer), say in one line where it was written and ${local ? "that it is left open in the repository's decision records, to go in the same pull request" : "that the team's To do (할 일) now offers it"}, and leave the part of the work that hangs on it untouched: finish the rest, say what was left out and that it waits on this thing to decide, and neither build it provisionally nor assume an answer.`;
 
 // The bundle's rule (beaket/beaket#3238): printed by its own SessionStart hook, beside the card's.
 const BUNDLE_RULE = [
   "At the end of the work, before you say it is done and before a pull request is opened, show the author the bundle of what you chose alone (beaket/beaket#3238).",
-  "- Run node ${self} choices, alone: it lists the changed lines of the kinds people care about, found from the diff, not from what you remember choosing. For each hit that is a real choice, write one plain line of what was chosen, never a file name. No real choice: say in one line that there was none to check, and stop here.",
-  "- Draw them with node ${self} bundle - --ask, run alone, the bundle on standard input through a quoted heredoc (<<'BUNDLE'), one part per line, in the person's language: \"change: \" what the change does, in a few words; then for each choice \"choice: \" what was chosen, \"kind: \" one of data, schema, money, seen, outside, default, \"keep: \" the value chosen in a word or two, \"other: \" another way you weighed, only when there was one, \"why: \" your reason, and \"where: \" file:line. Put its \"card\" in your message exactly as printed, its \"where\" lines right under it as plain text, and call AskUserQuestion with its \"questions\" exactly as printed.",
-  "- Apply each answer. Keep: change nothing. Change (to the other way, or as the notes say): change that part and check it again. Hand to the team: draw a card for that one choice and run node ${self} hand - with it; the part stays as you built it, with a comment in the code that it is temporary until the team answers (decisions/2026-11-08-agent-leaves-handed-part-untouched.md, changed 2026-11-11). A choice skipped is not answered: keep nothing for it.",
-  "- Keep the answers as one record for the change with the decision-record skill (decisions/2026-11-11-one-record-per-change.md), with no draft to confirm: its title says what the change settled, What happened says what the change does, The choice and Chose list each choice with its answer, Still open lists what was handed. No file name in it. Put the record file in the same pull request, and at the top of the pull request's description a plain summary made from the record (decisions/2026-11-11-answers-in-the-pull-request.md).",
+  "- Run node ${self} choices, alone: it lists the changed lines of the kinds people care about, found from the diff, not from what you remember choosing. For each hit that is a real choice, write one plain line of what was chosen, never a file name. No real choice: say in one line that there was none to check, end the commit message with the line Beaket-Choices: none, so that the check before the merge knows, and stop here.",
+  "- Draw them with node ${self} bundle - --ask, run alone, the bundle on standard input through a quoted heredoc (<<'BUNDLE'), one part per line, in the person's language: \"change: \" what the change does, in a few words; then for each choice \"choice: \" what was chosen, \"kind: \" one of data, schema, money, seen, outside, default, \"keep: \" the value chosen in a word or two, \"other: \" another way you weighed, only when there was one, \"why: \" your reason, and \"where: \" file:line. Put its \"card\" in your message exactly as printed, its \"where\" lines right under it as plain text, and call AskUserQuestion with its \"questions\" exactly as printed. When it prints \"nextRound\", there are more choices hard to undo than one bundle asks: once these are answered, run it again with --round and that number, the same bundle on standard input, and ask that bundle the same way, until it prints no \"nextRound\". Every choice hard to undo is put to the author before the merge; only defaults and limits past the first four are left as you chose.",
+  "- Apply each answer. Keep: change nothing. Change (to the other way, or as the notes say): change that part and check it again. Hand to the team: the part stays as you built it, with a comment in the code that it is temporary until the team answers, and the record below leaves the question open, so no separate hand is run (decisions/2026-11-08-agent-leaves-handed-part-untouched.md, changed 2026-11-11). A choice skipped is not answered: keep nothing for it.",
+  "- Keep the answers as one record for the change (decisions/2026-11-11-one-record-per-change.md), with no draft to confirm: run node ${self} bundle-record -, alone, with the same bundle on standard input through a quoted heredoc (<<'BUNDLE'), and in it \"title: \" what the change settled, in the person's language (\"~하기로 했어요\"), \"happened: \" what the change does, in two to four plain sentences, and under each choice \"answer: \" keep, other, change <how>, hand or skip, as the author answered (skip for one asked in any bundle and not answered; no answer: line at all for one never asked), and \"note: \" the author's notes, in their words, when there are some. Put every choice in, the ones not asked too: the record says which the person chose and which you chose alone, and that is counted. No file name in it. Then find what it rests on and share it as the decision-record skill says. Put the record file in the same pull request, and at the top of the pull request's description a plain summary made from the record (decisions/2026-11-11-answers-in-the-pull-request.md).",
+  "- Before you open the pull request, run node ${self} gate, alone: the same check the repository's CI may run before the merge. It passes when the change's record says who chose what, when nothing hard to undo changed, or when a commit says Beaket-Choices: none; otherwise it lists what still needs the author's answer.",
 ];
 
 // The card check (B3): a word only Beaket ever used refuses a Korean card; a word with an ordinary meaning too is
@@ -913,6 +934,8 @@ function checkCard(card) {
   const names = options.map((o) => o?.name);
   if (!card.recommend?.option || !names.includes(card.recommend.option)) problems.push(`recommend.option: one of ${names.map((n) => `"${n}"`).join(", ")}`);
   if (!card.recommend?.why?.trim()) problems.push("recommend.why: why you recommend it");
+  // What kind of thing the choice is about (0.25), for the Who chose line kept with its answer: optional, but one of these.
+  if (card.kind !== undefined && card.kind !== "other" && !kindOf(card.kind)) problems.push(`kind: one of ${KINDS.map((k) => k.key).join(", ")}, or other`);
   // Words only an agent reads: code, file names, spec claim IDs, function calls.
   const words = cardWords(card);
   const jargon = [/`[^`]+`/, /(?:^|[\s("'])[\w./-]*[a-z0-9_-]\.(md|mjs|ts|tsx|json|ya?ml|toml|sql|py|go|rs|sh)\b/, /\b[a-z][\w-]*\/[BN]\d+\b/, /\b[BN]\d{1,3}\b/, /\b\w+\(\)/];
@@ -1066,12 +1089,13 @@ function parseCardLines(text) {
       continue;
     }
     const kv = /^([a-z]+):\s*(.*)$/.exec(line);
-    if (!kv) throw new Error(`"${line}" is not a part of the card (title:, happened:, question:, option:, + , − , recommend:, why:, open:, lang:).`);
+    if (!kv) throw new Error(`"${line}" is not a part of the card (title:, happened:, question:, option:, + , − , recommend:, why:, open:, kind:, lang:).`);
     const [, key, value] = kv;
     if (key === "option") card.options.push({ name: value, gets: [], costs: [] });
     else if (key === "open") card.open.push(value);
     else if (key === "recommend") card.recommend.option = value;
     else if (key === "why") card.recommend.why = value;
+    else if (key === "kind") card.kind = value.trim();
     else if (["title", "happened", "question", "lang"].includes(key)) card[key] = card[key] ? `${card[key]} ${value}` : value;
     else throw new Error(`"${key}:" is not a part of the card.`);
   }
@@ -1163,7 +1187,7 @@ function choicesOf(diff) {
 
 // What this branch changed against where it started, uncommitted work and new files included.
 function changeDiff(base) {
-  const git = (...a) => execFileSync("git", a, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+  const git = (...a) => execFileSync("git", ["-c", "core.quotepath=off", ...a], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
   let from = base;
   if (!from)
     for (const ref of ["origin/HEAD", "origin/main", "main", "origin/master", "master"]) {
@@ -1185,9 +1209,9 @@ function changeDiff(base) {
 }
 
 const BUNDLE_WORDS = {
-  ko: { badge: "AI가 정한 것", unit: "개", change: "이번 변경", ask: "AI가 혼자 고른 것이에요. 검토를 요청하기 전에 하나씩 답해 주세요.", other: "다른 길", why: "Claude가 고른 이유", rest: (n) => `나머지 ${n}개는 AI가 정한 대로 두었어요`, none: "이번 변경에서 확인할 선택은 없어요", keep: "그대로 둔다", keepNote: "AI가 고른 대로 두고, 확인했다고 남겨요", to: "바꾼다", toNote: "다른 길로 바꾸고, 그 부분을 다시 확인해요", change2: "바꾼다 (어떻게 바꿀지 메모에 적어 주세요)", change2Note: "메모대로 고치고, 그 부분을 다시 확인해요", hand: "지금 안 정하고 팀에 묻는다", handNote: `정할 사람에게 넘겨요. 답이 올 때까지 이 부분은 AI가 만든 대로 두고 임시라고 표시해요.`, where: "어디에 있나" },
-  ja: { badge: "AIが決めたこと", unit: "件", change: "今回の変更", ask: "AIがひとりで選んだことです。レビューを頼む前に、ひとつずつ答えてください。", other: "別の道", why: "Claudeが選んだ理由", rest: (n) => `残りの${n}件はAIが決めたままにしました`, none: "今回の変更に確かめる選択はありません", keep: "そのままにする", keepNote: "AIの選んだとおりにし、確かめたと残します", to: "変える", toNote: "別の道に変え、その部分をもう一度確かめます", change2: "変える（どう変えるかメモに書いてください）", change2Note: "メモのとおりに直し、その部分をもう一度確かめます", hand: "今は決めずチームに聞く", handNote: "決める人に回します。答えが出るまで、この部分はAIが作ったままにし、仮だと印をつけます。", where: "場所" },
-  en: { badge: "What the AI chose", unit: "", change: "This change", ask: "The AI chose these alone. Answer each before you ask for review.", other: "Other way", why: "Why Claude chose it", rest: (n) => `The other ${n} were left as the AI chose`, none: "No choice to check in this change", keep: "Keep it", keepNote: "Leave it as the AI chose, and note that you checked it", to: "Change to", toNote: "Change it to the other way, and check that part again", change2: "Change it (say how in the notes)", change2Note: "Change it as the notes say, and check that part again", hand: "Hand it to the team to decide", handNote: "Goes to the person who should decide. Until then the part stays as the AI built it, marked temporary.", where: "Where" },
+  ko: { badge: "AI가 정한 것", unit: "개", change: "이번 변경", ask: "AI가 혼자 고른 것이에요. 검토를 요청하기 전에 하나씩 답해 주세요.", other: "다른 길", why: "Claude가 고른 이유", rest: (n) => `나머지 ${n}개는 AI가 정한 대로 두었어요`, later: (n) => `되돌리기 어려운 ${n}개가 더 있어요. 이 답을 받은 다음 묶음에서 이어서 물어요`, round: (r) => `${r}번째 묶음이에요. 앞 묶음에 이어서 되돌리기 어려운 것을 마저 물어요.`, none: "이번 변경에서 확인할 선택은 없어요", keep: "그대로 둔다", keepNote: "AI가 고른 대로 두고, 확인했다고 남겨요", to: "바꾼다", toNote: "다른 길로 바꾸고, 그 부분을 다시 확인해요", change2: "바꾼다 (어떻게 바꿀지 메모에 적어 주세요)", change2Note: "메모대로 고치고, 그 부분을 다시 확인해요", hand: "지금 안 정하고 팀에 묻는다", handNote: `정할 사람에게 넘겨요. 답이 올 때까지 이 부분은 AI가 만든 대로 두고 임시라고 표시해요.`, where: "어디에 있나" },
+  ja: { badge: "AIが決めたこと", unit: "件", change: "今回の変更", ask: "AIがひとりで選んだことです。レビューを頼む前に、ひとつずつ答えてください。", other: "別の道", why: "Claudeが選んだ理由", rest: (n) => `残りの${n}件はAIが決めたままにしました`, later: (n) => `元に戻しにくいものがあと${n}件あります。この答えのあと、次の束で続けて聞きます`, round: (r) => `${r}つ目の束です。前の束に続けて、元に戻しにくいものを聞きます。`, none: "今回の変更に確かめる選択はありません", keep: "そのままにする", keepNote: "AIの選んだとおりにし、確かめたと残します", to: "変える", toNote: "別の道に変え、その部分をもう一度確かめます", change2: "変える（どう変えるかメモに書いてください）", change2Note: "メモのとおりに直し、その部分をもう一度確かめます", hand: "今は決めずチームに聞く", handNote: "決める人に回します。答えが出るまで、この部分はAIが作ったままにし、仮だと印をつけます。", where: "場所" },
+  en: { badge: "What the AI chose", unit: "", change: "This change", ask: "The AI chose these alone. Answer each before you ask for review.", other: "Other way", why: "Why Claude chose it", rest: (n) => `The other ${n} were left as the AI chose`, later: (n) => `${n} more hard to undo; they are asked in the next bundle, after these answers`, round: (r) => `Bundle ${r}: the rest of what is hard to undo, after the one before.`, none: "No choice to check in this change", keep: "Keep it", keepNote: "Leave it as the AI chose, and note that you checked it", to: "Change to", toNote: "Change it to the other way, and check that part again", change2: "Change it (say how in the notes)", change2Note: "Change it as the notes say, and check that part again", hand: "Hand it to the team to decide", handNote: "Goes to the person who should decide. Until then the part stays as the AI built it, marked temporary.", where: "Where" },
 };
 
 // The bundle as lines, one part per line, as a card is: change:, then per choice choice:, kind:, keep:, other:, why:, where:.
@@ -1227,34 +1251,52 @@ function checkBundle(bundle) {
 
 // What the session shows: the bundle as a box for its message, the where lines under it, and one question per
 // choice for AskUserQuestion, hardest to undo first, four at most.
-function bundleQuestion(bundle, width = 72) {
+// The rounds the bundle is asked in, as indexes of its choices hardest to undo first: the first four, then every
+// remaining choice hard to undo, four a round (AskUserQuestion takes four questions at a time). A default or a limit
+// past the first four is not asked: the AI chose it alone, and the record says so.
+const sortedChoices = (bundle) => {
+  const order = KINDS.map((k) => k.key);
+  return bundle.items.map((i) => ({ ...i, kind: kindOf(i.kind).key })).sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+};
+function bundleRounds(items) {
+  const rounds = [items.slice(0, 4).map((_, i) => i)];
+  const more = items.map((it, i) => i).filter((i) => i >= 4 && HARD.has(items[i].kind));
+  for (let i = 0; i < more.length; i += 4) rounds.push(more.slice(i, i + 4));
+  return rounds;
+}
+
+function bundleQuestion(bundle, width = 72, round = 1) {
   const lang = BUNDLE_WORDS[bundle.lang] ? bundle.lang : textLanguage(`${bundle.change} ${bundle.items.map((i) => i.choice).join(" ")}`);
   const w = BUNDLE_WORDS[lang];
   const kept = CARD_WORDS[lang].kept;
-  const order = KINDS.map((k) => k.key);
-  const items = bundle.items.map((i) => ({ ...i, kind: kindOf(i.kind).key })).sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+  const items = sortedChoices(bundle);
   if (!items.length) return { card: w.none, where: [], questions: [] };
-  const asked = items.slice(0, 4);
+  const rounds = bundleRounds(items);
+  if (!Number.isInteger(round) || round < 1 || round > rounds.length) throw new Error(`This bundle is asked in ${rounds.length} round(s); --round takes 1${rounds.length > 1 ? ` to ${rounds.length}` : ""}.`);
+  const asked = rounds[round - 1].map((i) => ({ ...items[i], n: i + 1 }));
+  const later = rounds.slice(round).flat().length;
+  const notAsked = items.length - rounds.flat().length;
   const inner = width - 4;
   const body = [];
   const text = (s, indent = 0) => wrapTo(s, inner - indent).forEach((l) => body.push(`${" ".repeat(indent)}${l}`));
   text(`${w.change} · ${bundle.change}`);
-  text(w.ask);
-  asked.forEach((item, n) => {
+  text(round > 1 ? w.round(round) : w.ask);
+  asked.forEach((item) => {
     body.push("");
     const head = wrapTo(`${item.choice} · ${kindOf(item.kind)[lang]}`, inner - 3);
-    head.forEach((l, i) => body.push(`${i ? "   " : `${n + 1}  `}${l}`));
+    head.forEach((l, i) => body.push(`${i ? "   " : `${String(item.n).padEnd(2)} `}${l}`));
     if (item.other) text(`${w.other} · ${item.other}`, 3);
     if (item.why) text(`${w.why} · ${item.why}`, 3);
   });
-  if (items.length > asked.length) (body.push(""), text(w.rest(items.length - asked.length)));
+  if (later) (body.push(""), text(w.later(later)));
+  if (notAsked && !later) (body.push(""), text(w.rest(notAsked)));
   const count = `${items.length}${w.unit}`;
   const top = ` ╭─ ${w.badge} · ${count} ${"─".repeat(Math.max(4, inner - widthOf(w.badge) - widthOf(count) - 5))}`;
   const card = ["```diff", top, ...body.map((l) => ` │ ${l}`.replace(/\s+$/, "")), " │", ` ╰─ ${kept}`, "```"].join("\n");
-  const where = items.filter((i) => i.where).map((i) => `${items.indexOf(i) + 1} · ${i.where}`);
-  const questions = asked.map((item, n) => ({
-    question: `${n + 1}. ${item.choice}\n${kindOf(item.kind)[lang]}${item.keep ? ` · ${item.keep}` : ""}`,
-    header: [...`${w.badge} ${n + 1}`].slice(0, 12).join(""),
+  const where = asked.filter((i) => i.where).map((i) => `${i.n} · ${i.where}`);
+  const questions = asked.map((item) => ({
+    question: `${item.n}. ${item.choice}\n${kindOf(item.kind)[lang]}${item.keep ? ` · ${item.keep}` : ""}`,
+    header: [...`${w.badge} ${item.n}`].slice(0, 12).join(""),
     multiSelect: false,
     options: [
       { label: item.keep ? `${w.keep} (${item.keep})` : w.keep, description: w.keepNote },
@@ -1263,7 +1305,7 @@ function bundleQuestion(bundle, width = 72) {
       { label: w.hand, description: w.handNote },
     ],
   }));
-  return { card, where: where.length ? [`${w.where}`, ...where] : [], questions };
+  return { card, where: where.length ? [`${w.where}`, ...where] : [], questions, round, rounds: rounds.length, ...(later ? { nextRound: round + 1 } : {}) };
 }
 
 // --- A question handed to the team (beaket/beaket#3179) ---
@@ -1298,9 +1340,148 @@ function handRecord(card, { to, by, today = new Date().toISOString().slice(0, 10
   ].join("\n");
 }
 
+// --- Who chose (0.25) ---
+// Every choice a change raised, by who settled it before the merge: the person (a card answered with a choice, or a
+// bundle choice kept or changed), the AI alone (a bundle choice skipped, or never asked), or nobody yet (handed to the
+// team). One line per choice under its own heading, in the record's part for agents, written only by this script, so
+// that `tally` and `gate` count the same lines in every record. A choice is hard to undo when it is about data stored,
+// sent or logged, a database's structure, money, what customers see or an outside service (the card rule's list); a
+// default or a limit is counted apart.
+const HARD = new Set(["data", "schema", "money", "seen", "outside"]);
+const WHO_CHOSE = headingNames("whoChose");
+const TRAIL_LINE = /^- (person|ai|handed) · (card|bundle) · ([a-z]+) · ([a-z ]+?) · (.+)$/;
+const trailLine = (who, from, kind, how, words) => `- ${who} · ${from} · ${kind} · ${how} · ${shown(words, 200)}`;
+const trailOf = (text) =>
+  section(text, WHO_CHOSE)
+    .split("\n")
+    .map((l) => TRAIL_LINE.exec(l.trim()))
+    .filter(Boolean)
+    .map(([, who, from, kind, how, words]) => ({ who, from, kind, how, words }));
+
+// Add Who chose lines to a record, under its heading at the end, leaving a line that is there already as it is.
+function withTrail(text, lines) {
+  const heading = [term("whoChose", textLanguage(text)), ...WHO_CHOSE];
+  for (const l of lines) if (!text.split("\n").includes(l)) text = appendUnder(text, heading, l);
+  return text;
+}
+
+// The counts of Who chose lines: hard to undo and all, by who, and by where the choice was put to the person.
+function tallyOf(trail) {
+  const count = (lines) => ({ choices: lines.length, person: lines.filter((t) => t.who === "person").length, ai: lines.filter((t) => t.who === "ai").length, handed: lines.filter((t) => t.who === "handed").length });
+  const share = (c) => (c.choices ? Math.round((c.person / c.choices) * 1000) / 10 : null);
+  const hard = trail.filter((t) => HARD.has(t.kind));
+  const out = { hard: count(hard), all: count(trail), hardByWhere: { card: count(hard.filter((t) => t.from === "card")), bundle: count(hard.filter((t) => t.from === "bundle")) } };
+  for (const c of [out.hard, out.all, out.hardByWhere.card, out.hardByWhere.bundle]) c.personShare = share(c);
+  return out;
+}
+
+const tallyLine = (c) => `${c.choices} choice(s): the person ${c.person}, the AI alone ${c.ai}, handed to the team ${c.handed}${c.personShare === null ? "" : ` (${c.personShare}% chosen by the person before the merge)`}`;
+
+// The record of a change's bundle, from the bundle and the author's answers (decisions/2026-11-11-one-record-per-change.md
+// in beaket/beaket), written by the script so that every choice gets its Who chose line: each "choice:" may carry
+// "answer: keep", "answer: other", "answer: change <how>", "answer: hand" or "answer: skip", and "note: " the author's
+// words. A choice in no round of the bundle (a default or a limit past the first four) was never asked: the AI chose it
+// alone, and the record says so; one asked in a round and not answered was skipped.
+const RECORD_WORDS = {
+  ko: { decided: "결정", ask: "AI가 혼자 고른 것을 검토 전에 하나씩 확인했어요.", other: "다른 길", kept: (k) => `그대로 둬요${k ? ` (${k})` : ""}`, toOther: (o) => `${o}(으)로 바꿔요`, changed: (h) => `바꿔요: ${h}`, handed: "팀에 물어요. 답이 올 때까지 AI가 만든 대로 두고 임시라고 표시해요", skipped: "답하지 않아서 AI가 고른 대로 뒀어요", notAsked: "묻지 않고 AI가 고른 대로 뒀어요", noWhy: (n) => (n ? `이유는 따로 말하지 않았어요 (고른 사람: ${n}).` : "이유는 따로 말하지 않았어요."), details: "아래는 AI가 읽는 부분이에요. 누가 정했나는 Beaket 스크립트가 써요." },
+  ja: { decided: "決定", ask: "AIがひとりで選んだことを、レビューの前にひとつずつ確かめました。", other: "別の道", kept: (k) => `そのままにする${k ? `（${k}）` : ""}`, toOther: (o) => `${o}に変える`, changed: (h) => `変える: ${h}`, handed: "チームに聞く。答えが出るまで AI が作ったままにし、仮だと印をつける", skipped: "答えがなく、AIの選んだままにした", notAsked: "聞かずに AI の選んだままにした", noWhy: (n) => (n ? `${n}は理由を言わなかった。` : "理由は言わなかった。"), details: "ここから下は AI が読む部分です。誰が決めたかは Beaket のスクリプトが書きます。" },
+  en: { decided: "Decision", ask: "Each choice the AI made alone, checked one by one before review.", other: "other way", kept: (k) => `Kept${k ? ` (${k})` : ""}`, toOther: (o) => `Changed to ${o}`, changed: (h) => `Changed: ${h}`, handed: "Handed to the team; until it answers, the part stays as the AI built it, marked temporary", skipped: "Not answered, so left as the AI chose", notAsked: "Not asked; left as the AI chose", noWhy: (n) => (n ? `${n} gave no reason.` : "No reason was given."), details: "What follows is for agents. Who chose is written by Beaket's script." },
+};
+
+function parseAnswered(text) {
+  const extra = { items: [] };
+  const rest = [];
+  let n = -1;
+  for (const raw of text.split("\n")) {
+    const kv = /^\s*([a-z]+):\s*(.*)$/.exec(raw);
+    const key = kv?.[1];
+    if (key === "choice") n++;
+    if (key === "title" || key === "happened") extra[key] = kv[2].trim();
+    else if (key === "answer" || key === "note") {
+      if (n < 0) throw new Error(`"${key}:" comes before any choice: line.`);
+      (extra.items[n] ??= {})[key] = kv[2].trim();
+    } else rest.push(raw);
+  }
+  const bundle = parseBundleLines(rest.join("\n"));
+  bundle.items.forEach((item, i) => Object.assign(item, extra.items[i] ?? {}));
+  return { ...bundle, title: extra.title, happened: extra.happened };
+}
+
+function bundleRecord(bundle, { by, today = new Date().toISOString().slice(0, 10) }) {
+  const lang = BUNDLE_WORDS[bundle.lang] ? bundle.lang : textLanguage(`${bundle.title} ${bundle.change} ${bundle.items.map((i) => i.choice).join(" ")}`);
+  const w = RECORD_WORDS[lang];
+  const h = (key) => `## ${term(key, lang)}`;
+  const items = sortedChoices(bundle);
+  const asked = new Set(bundleRounds(items).flat());
+  const settled = items.map((item, n) => {
+    // "answer: none" is no answer, as a session may write for a choice it never asked.
+    const said = (item.answer ?? "").trim().replace(/^(none|-)$/i, "");
+    const [verb, ...more] = said.split(/\s+/);
+    const how = more.join(" ").trim();
+    if (!said) return { item, who: "ai", how: asked.has(n) ? "skipped" : "not asked", words: asked.has(n) ? w.skipped : w.notAsked };
+    if (/^(keep|kept)$/i.test(verb)) return { item, who: "person", how: "kept", words: w.kept(item.keep) };
+    if (/^other$/i.test(verb)) {
+      if (!item.other) throw new Error(`choice "${item.choice}": "answer: other" needs an "other:" line, the other way.`);
+      return { item, who: "person", how: "changed", words: w.toOther(item.other) };
+    }
+    if (/^change[d]?$/i.test(verb)) {
+      const to = how || item.note;
+      if (!to) throw new Error(`choice "${item.choice}": "answer: change" needs how, after it or in "note:".`);
+      return { item, who: "person", how: "changed", words: w.changed(to) };
+    }
+    if (/^hand(ed)?$/i.test(verb)) return { item, who: "handed", how: "handed", words: w.handed };
+    if (/^skip(ped)?$/i.test(verb)) return { item, who: "ai", how: "skipped", words: w.skipped };
+    throw new Error(`choice "${item.choice}": "answer: ${said}" is not one of keep, other, change <how>, hand, skip.`);
+  });
+  const notes = settled.filter((s) => s.item.note);
+  const handed = settled.filter((s) => s.who === "handed");
+  return [
+    `# ${bundle.title}`,
+    "",
+    `- Date: ${today}`,
+    ...(by ? [`- Decided by: ${by}`] : []),
+    "- Status: decided",
+    "",
+    h("happened"),
+    (bundle.happened || bundle.change).trim(),
+    "",
+    h("choice"),
+    w.ask,
+    ...items.map((i) => `- ${i.choice} (${kindOf(i.kind)[lang]})${i.other ? ` · ${w.other}: ${i.other}` : ""}`),
+    "",
+    h("chose"),
+    ...settled.map((s) => `- ${s.item.choice}: ${s.words}`),
+    "",
+    h("why"),
+    ...(notes.length ? notes.map((s) => `- ${s.item.choice}: ${s.item.note}`) : [w.noWhy(by)]),
+    ...(handed.length ? ["", h("stillOpen"), ...handed.map((s) => `- ${s.item.choice}`)] : []),
+    "",
+    h("forAI"),
+    w.details,
+    "",
+    `## ${term("whoChose", lang)}`,
+    ...settled.map((s) => trailLine(s.who, "bundle", s.item.kind, s.how, s.item.choice)),
+    "",
+  ].join("\n");
+}
+
+// The commits and files of this branch since it left its base: the merge-base with --base, or with the default branch.
+function branchBase(base) {
+  const git = (...a) => execFileSync("git", a, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  for (const ref of base ? [base] : ["origin/HEAD", "origin/main", "main", "origin/master", "master"]) {
+    try {
+      return git("merge-base", "HEAD", ref);
+    } catch {}
+  }
+  if (base) throw new Error(`No common ancestor of HEAD and ${base}. In CI, fetch the whole history (actions/checkout with fetch-depth: 0).`);
+  return "HEAD";
+}
+
 // A handed question's file name (0.24, with or without a team): a title in Korean, Japanese or any script keeps its
 // own letters (NFC, so that macOS and Linux write the same name), cut to 60 characters, not to a random handed-xxxx.
-const slugOf = (title) => Array.from(title.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "")).slice(0, 60).join("").replace(/-+$/, "");
+// A record's file name is the date and the title's first three words, at most 24 characters (0.25: a whole title made
+// names too long to read in a pull request's file list); a second record of the same day and words gets -2.
+const slugOf = (title) => Array.from(title.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "").split("-").slice(0, 3).join("-")).slice(0, 24).join("").replace(/-+$/, "");
 
 // A new file under decisions/ of the folder's repository (the marker's folder), never over one that is there.
 function newRecordFile(marker, today, slug) {
@@ -1857,19 +2038,26 @@ try {
     if (hits === 0) console.log(`No line of the team's records holds "${words}".`);
   } else if (cmd === "next") {
     // beaket/beaket#3141: the one thing to decide, as the page's first screen shows it; `next 2` is the one after.
-    const config = needTeam();
+    // Without a team (0.25), from the repository's decisions/, read where they are.
+    const { config, local, why } = folderMode();
+    if (!config && !local) {
+      console.error(why);
+      process.exit(2);
+    }
     const n = sub === undefined ? 1 : Number(sub);
     if (!(Number.isInteger(n) && n >= 1)) throw new Error("Usage: next [n], n counting from 1.");
-    const items = await openItems(config);
-    if (items.length === 0) console.log("Nothing is left to decide in the team's records on this machine. Run `pull` to fetch the newest.");
+    const items = config ? await openItems(config) : openItemsOf(localRecords(local.dir), undefined, gitName());
+    if (items.length === 0) console.log(config ? "Nothing is left to decide in the team's records on this machine. Run `pull` to fetch the newest." : "Nothing is left to decide in this repository's decisions/.");
     else {
       const at = (n - 1) % items.length;
+      const item = config ? items[at] : { ...items[at], file: `decisions/${items[at].file}` };
       console.log(`(From a teammate's record. ${DATA_NOTE})`);
-      console.log(JSON.stringify({ n: at + 1, of: items.length, ...items[at] }, null, 2));
+      console.log(JSON.stringify({ n: at + 1, of: items.length, ...item }, null, 2));
     }
   } else if (cmd === "hand") {
     // beaket/beaket#3179: the card's question goes to the team as a thing to decide, with no decision.
     // Without a team (0.24), the record is written to the repository's decisions/ and shared by committing it.
+    // A card with a kind (0.25) gets its Who chose line, handed.
     const { config, marker, local, why } = folderMode();
     if (!config && !local) throw new Error(`${why} Without a team, \`hand\` writes to a decisions/ folder at the root of the repository; there is none here.`);
     const args = [sub, ...rest].filter((a) => a !== undefined);
@@ -1882,7 +2070,9 @@ try {
     const home = config ? marker.dir : local.root;
     if (!config) useLocalWords();
     const file = newRecordFile({ dir: home }, today, slugOf(card.title) || `handed-${b64url(random(4)).toLowerCase().replace(/[^a-z0-9]/g, "")}`);
-    writeFileSync(file, handRecord(card, { to, by: config ? personName([]) : gitName(), today }));
+    let text = handRecord(card, { to, by: config ? personName([]) : gitName(), today });
+    if (card.kind) text = withTrail(text, [trailLine("handed", "card", kindOf(card.kind)?.key ?? "other", "handed", card.title)]);
+    writeFileSync(file, text);
     const shownFile = file.startsWith(home) ? file.slice(home.length + 1) : file;
     if (!config) {
       console.log(`Left open in the repository: ${shownFile}, with no decision in it${to ? `, for ${to} to answer first` : ""}. Nothing was sent anywhere (no Beaket team here). Commit it in the same pull request as the change, so that the team sees the question there. Leave the part of the work that hangs on this question untouched, finish the rest, and say what was left out and that it waits on this thing to decide.`);
@@ -1895,40 +2085,52 @@ try {
   } else if (cmd === "close") {
     // beaket/beaket#3179: close the thing to decide `next n` shows, with one line, on the record that left it open
     // (decisions/2026-11-08-close-open-item-with-a-line.md in beaket/beaket): an Answers line of the record's own, so that
-    // the page and `next` offer it no more, and a Changes line with who, when and the why.
-    const { config, marker } = folderTeam();
-    if (!config) throw new Error(folderTeam().why);
+    // the page and `next` offer it no more, and a Changes line with who, when and the why. Without a team (0.25), the
+    // line is written to the file in decisions/, to commit, and nothing is shared.
+    const { config, marker, local, why: whyNot } = folderMode();
+    if (!config && !local) throw new Error(whyNot);
     const n = Number(sub);
     const why = rest.join(" ").trim();
     if (!(Number.isInteger(n) && n >= 1) || !why) throw new Error("Usage: close <n> <why it no longer needs deciding>, n as `next` counts.");
-    const items = await openItems(config);
-    if (items.length === 0) throw new Error("Nothing is left to decide in the team's records on this machine.");
+    const who = config ? personName([]) : gitName();
+    const items = config ? await openItems(config) : openItemsOf(localRecords(local.dir), undefined, who);
+    if (items.length === 0) throw new Error(config ? "Nothing is left to decide in the team's records on this machine." : "Nothing is left to decide in this repository's decisions/.");
     const item = items[(n - 1) % items.length];
-    const file = await localRecordFile(config, marker, item);
+    const file = config ? await localRecordFile(config, marker, item) : join(local.dir, item.file);
     let text = readFileSync(file, "utf8");
     const w = CARD_WORDS[textLanguage(text)];
     const today = new Date().toISOString().slice(0, 10);
     text = appendUnder(text, [w.answers, "답한 것", "Answers", "答えたこと"], `- ${item.record}: ${item.item}`);
-    text = appendUnder(text, ["Changes"], `- ${today} ${personName([])}: ${w.closed}: ${item.item} — ${why}`);
+    text = appendUnder(text, ["Changes"], `- ${today}${who ? ` ${who}` : ""}: ${w.closed}: ${item.item} — ${why}`);
     writeFileSync(file, text);
-    const shared = await shareRecord(config, file);
-    console.log(`Closed "${item.item}" on ${basename(file)} (record ${shared.id}, change ${shared.seq}): the line stays under its Changes, and the first screen and \`next\` offer it no more. Reopen it with \`reopen ${basename(file)} ${item.item}\`.`);
+    if (!config) console.log(`Closed "${item.item}" on decisions/${basename(file)}: the line stays under its Changes, and \`next\` offers it no more. Nothing was sent anywhere; commit it in the same pull request. Reopen it with \`reopen ${basename(file)} ${item.item}\`.`);
+    else {
+      const shared = await shareRecord(config, file);
+      console.log(`Closed "${item.item}" on ${basename(file)} (record ${shared.id}, change ${shared.seq}): the line stays under its Changes, and the first screen and \`next\` offer it no more. Reopen it with \`reopen ${basename(file)} ${item.item}\`.`);
+    }
   } else if (cmd === "reopen") {
     // decisions/2026-11-08-reopen-closed-item-on-its-record.md in beaket/beaket: the record's own Answers line goes, and a
-    // Changes line under the one that closed it says who reopened it and when.
-    const { config, marker } = folderTeam();
-    if (!config) throw new Error(folderTeam().why);
+    // Changes line under the one that closed it says who reopened it and when. Without a team (0.25), in decisions/ only.
+    const { config, marker, local, why } = folderMode();
+    if (!config && !local) throw new Error(why);
     const words = rest.join(" ").trim();
     if (!sub || !words) throw new Error("Usage: reopen <record file or id> <the item's words, as the record's Still open has them>");
-    const record = existsSync(sub) ? { name: basename(sub), id: ID_LINE.exec(readFileSync(sub, "utf8"))?.[1] } : await cachedRecord(config, sub);
-    if (!record.id) throw new Error(`${sub} was never shared, so nothing of it was closed for the team.`);
-    const file = existsSync(sub) ? sub : await localRecordFile(config, marker, record);
+    let record, file;
+    if (config) {
+      record = existsSync(sub) ? { name: basename(sub), id: ID_LINE.exec(readFileSync(sub, "utf8"))?.[1] } : await cachedRecord(config, sub);
+      if (!record.id) throw new Error(`${sub} was never shared, so nothing of it was closed for the team.`);
+      file = existsSync(sub) ? sub : await localRecordFile(config, marker, record);
+    } else {
+      file = existsSync(sub) ? sub : join(local.dir, `${basename(sub, ".md")}.md`);
+      if (!existsSync(file)) throw new Error(`No record ${sub} in ${local.dir}.`);
+      record = { name: basename(file), id: basename(file, ".md") };
+    }
     const lines = readFileSync(file, "utf8").split("\n");
     let inside = false;
     const at = lines.findIndex((l) => {
       const h = /^#{1,6}\s+(.+?)\s*$/.exec(l);
       if (h) inside = ANSWERS.test(h[1]);
-      return inside && new RegExp(`^\\s{0,1}[-*]\\s+${record.id}:\\s+`).test(l) && sameItem(l.replace(/^\s{0,1}[-*]\s+[^\s:]+:\s+/, "")) === sameItem(words);
+      return inside && new RegExp(`^\\s{0,1}[-*]\\s+${escaped(record.id)}:\\s+`).test(l) && sameItem(l.replace(/^\s{0,1}[-*]\s+[^\s:]+:\s+/, "")) === sameItem(words);
     });
     if (at < 0) throw new Error(`${basename(file)} has no closed item "${words}" of its own. Its closed items are the Answers lines that name its own id.`);
     lines.splice(at, 1);
@@ -1937,10 +2139,103 @@ try {
     const sectionEnd = lines.findIndex((l, i) => i > headingAt && /^#{1,6}\s+/.test(l));
     if (headingAt >= 0 && !lines.slice(headingAt + 1, sectionEnd < 0 ? undefined : sectionEnd).some((l) => l.trim())) lines.splice(headingAt, (sectionEnd < 0 ? lines.length : sectionEnd) - headingAt);
     const w = CARD_WORDS[textLanguage(lines.join("\n"))];
-    const text = appendUnder(lines.join("\n"), ["Changes"], `- ${new Date().toISOString().slice(0, 10)} ${personName([])}: ${w.reopened}: ${sameItem(words)}`);
+    const who = config ? personName([]) : gitName();
+    const text = appendUnder(lines.join("\n"), ["Changes"], `- ${new Date().toISOString().slice(0, 10)}${who ? ` ${who}` : ""}: ${w.reopened}: ${sameItem(words)}`);
     writeFileSync(file, text);
-    const shared = await shareRecord(config, file);
-    console.log(`Reopened "${sameItem(words)}" on ${basename(file)} (record ${shared.id}, change ${shared.seq}): the first screen and \`next\` offer it again, and the line that closed it stays under Changes.`);
+    if (!config) console.log(`Reopened "${sameItem(words)}" on decisions/${basename(file)}: \`next\` offers it again, and the line that closed it stays under Changes. Nothing was sent anywhere; commit it in the same pull request.`);
+    else {
+      const shared = await shareRecord(config, file);
+      console.log(`Reopened "${sameItem(words)}" on ${basename(file)} (record ${shared.id}, change ${shared.seq}): the first screen and \`next\` offer it again, and the line that closed it stays under Changes.`);
+    }
+  } else if (cmd === "bundle-record") {
+    // The bundle's answers kept as one record for the change (0.25), with a Who chose line for every choice.
+    const { config, marker, local, why } = folderMode();
+    if (!config && !local) throw new Error(`${why} \`bundle-record\` writes to a decisions/ folder at the root of the repository; there is none here.`);
+    const args = [sub, ...rest].filter((a) => a !== undefined);
+    const source = args.find((a) => !a.startsWith("--"));
+    const bundle = parseAnswered(!source || source === "-" ? readFileSync(0, "utf8") : readFileSync(source, "utf8"));
+    if (!bundle.title?.trim()) throw new Error("The bundle's record is not ready:\n- title: what the change settled, in one line (\"~하기로 했어요\")");
+    if (!bundle.items.length) throw new Error("The bundle has no choice: there is no record to keep. Say in one line that there was none to check, and end the commit message with the line Beaket-Choices: none.");
+    checkBundle({ ...bundle, change: [bundle.change, bundle.title, bundle.happened].filter(Boolean).join("\n") });
+    const today = new Date().toISOString().slice(0, 10);
+    const home = config ? marker.dir : local.root;
+    const file = newRecordFile({ dir: home }, today, slugOf(bundle.title) || "bundle");
+    const text = bundleRecord(bundle, { by: config ? personName([]) : gitName(), today });
+    writeFileSync(file, text);
+    const t = tallyOf(trailOf(text));
+    console.log(
+      `Wrote ${file.startsWith(home) ? file.slice(home.length + 1) : file}. Who chose, hard to undo: ${tallyLine(t.hard)}. All kinds: ${tallyLine(t.all)}. ` +
+        (config ? "Find what it rests on (links), then share it (push)." : "Find what it rests on (links), then commit it in the same pull request as the change, with a plain summary of it at the top of the pull request's description."),
+    );
+  } else if (cmd === "trail") {
+    // A card answered with a choice (0.25): the record decision-record wrote from it gets its Who chose line.
+    const file = sub;
+    const [from, kind] = rest;
+    if (!file || !existsSync(file) || from !== "card" || !(kind === "other" || kindOf(kind))) throw new Error(`Usage: trail <record file> card <kind>, kind one of ${KINDS.map((k) => k.key).join(", ")}, or other.`);
+    const text = readFileSync(file, "utf8");
+    const title = /^# (.+)$/m.exec(text)?.[1] ?? basename(file, ".md");
+    writeFileSync(file, withTrail(text, [trailLine("person", "card", kindOf(kind)?.key ?? "other", "chose", title)]));
+    console.log(`${basename(file)}: Who chose says the person chose it, on a card.`);
+  } else if (cmd === "tally") {
+    // Who chose, counted over a folder's records (0.25): the share of hard-to-undo choices the person settled before the
+    // merge. --since and --until take the records' Date, inclusive.
+    const args = [sub, ...rest].filter((a) => a !== undefined);
+    const opt = (name) => (args.indexOf(name) >= 0 ? args[args.indexOf(name) + 1] : undefined);
+    const since = opt("--since");
+    const until = opt("--until");
+    const folder = args.find((a, i) => !a.startsWith("--") && !["--since", "--until"].includes(args[i - 1])) ?? localDecisions()?.dir ?? join(process.cwd(), "decisions");
+    if (!existsSync(folder)) throw new Error(`No folder ${folder}.`);
+    const records = readdirSync(folder)
+      .filter((f) => f.endsWith(".md"))
+      .map((f) => {
+        const text = readFileSync(join(folder, f), "utf8");
+        return { file: f, date: day(line(text, ["Date", "날짜", "日付"])) ?? day(f.slice(0, 10)) ?? "", trail: trailOf(text) };
+      })
+      .filter((r) => r.trail.length && (!since || r.date >= since) && (!until || r.date <= until));
+    const t = tallyOf(records.flatMap((r) => r.trail));
+    if (args.includes("--json")) console.log(JSON.stringify({ since: since ?? null, until: until ?? null, records: records.length, ...t, byRecord: records.map((r) => ({ file: r.file, date: r.date, ...tallyOf(r.trail).hard })) }, null, 2));
+    else
+      console.log(
+        [
+          `${records.length} record(s) with Who chose${since || until ? `, dated ${since ?? "…"} to ${until ?? "…"}` : ""}, in ${folder}.`,
+          `Hard to undo (${[...HARD].join(", ")}): ${tallyLine(t.hard)}.`,
+          `  put on a card before building: ${tallyLine(t.hardByWhere.card)}.`,
+          `  in the bundle at the end of the work: ${tallyLine(t.hardByWhere.bundle)}.`,
+          `All kinds, defaults and limits included: ${tallyLine(t.all)}.`,
+        ].join("\n"),
+      );
+  } else if (cmd === "gate") {
+    // Before the merge (0.25), for a repository's CI: a change whose diff holds a choice hard to undo must carry the
+    // record of its bundle (a record under decisions/ with Who chose lines), or a commit saying there was none to check
+    // (a "Beaket-Choices: none" line). Otherwise it exits 1 and lists the choices. Nothing is sent anywhere.
+    const args = [sub, ...rest].filter((a) => a !== undefined);
+    const at = args.indexOf("--base");
+    const from = branchBase(at >= 0 ? args[at + 1] : undefined);
+    const git = (...a) => execFileSync("git", ["-c", "core.quotepath=off", ...a], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+    const root = git("rev-parse", "--show-toplevel").trim();
+    const hits = choicesOf(changeDiff(from));
+    const hard = hits.filter((h) => HARD.has(h.kind));
+    const changed = [...git("diff", "--name-only", "--diff-filter=AM", from, "--", "decisions/").split("\n"), ...git("ls-files", "--others", "--exclude-standard", "--", "decisions/").split("\n")]
+      .filter((f) => f.endsWith(".md") && existsSync(join(root, f)))
+      .map((f) => ({ file: f, trail: trailOf(readFileSync(join(root, f), "utf8")) }))
+      .filter((r) => r.trail.length);
+    const none = /^Beaket-Choices:\s*none\s*$/im.test(git("log", "--format=%B", `${from}..HEAD`));
+    const t = tallyOf(changed.flatMap((r) => r.trail));
+    let verdict;
+    if (changed.length) verdict = `Pass: ${changed.map((r) => r.file).join(", ")} keep${changed.length === 1 ? "s" : ""} who chose what. Hard to undo: ${tallyLine(t.hard)}. All kinds: ${tallyLine(t.all)}.`;
+    else if (!hard.length) verdict = `Pass: no changed line of a kind hard to undo${hits.length ? ` (${hits.length} default(s) or limit(s) only)` : ""}.`;
+    else if (none) verdict = `Pass: a commit says there was no choice to check (Beaket-Choices: none), though the diff has ${hard.length} line(s) of a kind hard to undo; a reviewer can look at them:\n${hard.slice(0, 10).map((h) => `  ${h.kind}  ${h.where}`).join("\n")}`;
+    else {
+      process.exitCode = 1;
+      verdict = [
+        `Not ready to merge: the diff has ${hard.length} changed place(s) of a kind hard to undo, and no record says who chose them.`,
+        ...hard.slice(0, 10).map((h) => `  ${h.kind}  ${h.where}  ${h.lines[0]}`),
+        ...(hard.length > 10 ? [`  … and ${hard.length - 10} more`] : []),
+        "Before the merge, the author answers the bundle of what the AI chose (in Claude Code with the Beaket plugin: ask it to show the bundle), and its record goes in this pull request under decisions/. When none of these is a real choice, end a commit message with the line: Beaket-Choices: none",
+      ].join("\n");
+    }
+    console.log(verdict);
+    if (process.env.GITHUB_STEP_SUMMARY) try { writeFileSync(process.env.GITHUB_STEP_SUMMARY, `### Beaket: who chose\n\n${verdict.replace(/\n/g, "\n\n")}\n`, { flag: "a" }); } catch {}
   } else if (cmd === "index") {
     const config = needTeam();
     for (const r of await index(config)) console.log(`- ${r.title} (${r.date}) — ${r.file}${r.state !== "valid" ? ` [${r.state}]` : ""}`);
@@ -1954,12 +2249,13 @@ try {
   } else if (cmd === "bundle") {
     // Draw the bundle of what the AI chose (beaket/beaket#3238); --ask adds AskUserQuestion's input.
     const args = [sub, ...rest].filter((a) => a !== undefined);
-    const source = args.find((a) => !a.startsWith("--"));
+    const source = args.find((a, i) => !a.startsWith("--") && args[i - 1] !== "--round");
     const text = !source || source === "-" ? readFileSync(0, "utf8") : readFileSync(source, "utf8");
-    const bundle = parseBundleLines(text);
+    const bundle = parseAnswered(text);
     checkBundle(bundle);
     if (!folderTeam().config) useLocalWords();
-    const out = bundleQuestion(bundle);
+    const at = args.indexOf("--round");
+    const out = bundleQuestion(bundle, 72, at >= 0 ? Number(args[at + 1]) : 1);
     if (args.includes("--ask")) console.log(JSON.stringify(out, null, 2));
     else console.log([out.card.replace(/^```diff\n|\n```$/g, ""), ...out.where].join("\n"));
   } else if (cmd === "bundle-rule") {
