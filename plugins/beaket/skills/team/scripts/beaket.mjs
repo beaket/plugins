@@ -1149,9 +1149,27 @@ function lineKind(file, line) {
   return null;
 }
 
+// What `gate` holds a merge back for (0.25): narrower than the bundle's kinds, since no session is there to drop
+// what is not a choice and a wrong stop blocks the merge. In a dry count on a team's 240 merged pull requests of a week,
+// 36 of the 38 the bundle's kinds stopped were not choices: preview and build scripts writing their own pictures,
+// console output, a Map's or a canvas's own methods, a comment. So the gate leaves out files that only run on a
+// developer's machine (scripts, tools, docs, previews, build and test helpers), comment lines and console output
+// (a logger still counts), and reads .save( .put( .insert( .upsert( .delete( only on a store-like receiver or after
+// await. A file write, a path from the environment, a schema, money and the rest stay as the bundle reads them.
+const DEV_FILE = /(^|\/)(scripts?|tools?|docs?|examples?|bench(marks?)?|fixtures?)\/|(^|\/)[\w.-]*(preview|test-?kit|test-?utils?)[\w.-]*\.(m?[jt]sx?|cjs|py)$|(^|\/)(build|[\w-]+\.config)\.(m?[jt]s|cjs)$/i;
+const COMMENT_LINE = /^\s*(\/\/|\/\*|\*|<!--|#(\s|$)|--\s)/;
+const STORE_CALL = /([\w$.\]\)]+)\.(insert|upsert|save|put|delete)\s*\(/gi;
+const STORE_LIKE = /\b(db|database|repo\w*|repository|model|collection|table|store|storage|client|prisma|knex|supabase|firestore|redis|s3|bucket|bigquery|kv)\b/i;
+function gateKind(file, line) {
+  if (DEV_FILE.test(file) || COMMENT_LINE.test(line)) return null;
+  let rest = line.replace(/\bconsole\.(log|info|warn|error|debug)\s*\(/g, "(");
+  if (!/\bawait\b/.test(rest)) rest = rest.replace(STORE_CALL, (m, recv, method) => (STORE_LIKE.test(recv) ? m : `${recv}(`));
+  return lineKind(file, rest);
+}
+
 // The changed lines of the kinds people care about, from a unified diff: one hit per kind for lines of the same
-// file within three lines of each other, with where it is and up to three of its lines.
-function choicesOf(diff) {
+// file within three lines of each other, with where it is and up to three of its lines. `gate` reads it with gateKind.
+function choicesOf(diff, kindOfLine = lineKind) {
   const hits = [];
   let file = null;
   let at = 0;
@@ -1170,7 +1188,7 @@ function choicesOf(diff) {
     if (!file || SKIP_FILE.test(file)) continue;
     if (raw.startsWith("+")) {
       const line = raw.slice(1);
-      const kind = line.trim() ? lineKind(file, line) : null;
+      const kind = line.trim() ? kindOfLine(file, line) : null;
       if (kind) {
         const last = hits.at(-1);
         if (last && last.file === file && last.kind === kind && at - last.end <= 3) {
@@ -2213,7 +2231,7 @@ try {
     const from = branchBase(at >= 0 ? args[at + 1] : undefined);
     const git = (...a) => execFileSync("git", ["-c", "core.quotepath=off", ...a], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
     const root = git("rev-parse", "--show-toplevel").trim();
-    const hits = choicesOf(changeDiff(from));
+    const hits = choicesOf(changeDiff(from), gateKind);
     const hard = hits.filter((h) => HARD.has(h.kind));
     const changed = [...git("diff", "--name-only", "--diff-filter=AM", from, "--", "decisions/").split("\n"), ...git("ls-files", "--others", "--exclude-standard", "--", "decisions/").split("\n")]
       .filter((f) => f.endsWith(".md") && existsSync(join(root, f)))

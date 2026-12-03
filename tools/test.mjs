@@ -272,6 +272,30 @@ test("gate before the merge: fails without a record, passes with one, with none 
   assert.match(none.out, /Beaket-Choices: none/);
 });
 
+test("gate leaves out developer-only files, comments, console output and a Map's own methods, not a real write", () => {
+  const r = repo();
+  mkdirSync(join(r.dir, "docs", "design"), { recursive: true });
+  mkdirSync(join(r.dir, "scripts"), { recursive: true });
+  mkdirSync(join(r.dir, "src"), { recursive: true });
+  writeFileSync(join(r.dir, "docs", "design", "hanger-preview.mjs"), 'writeFileSync(join(HERE, "hanger-4x.png"), png);\nconsole.log(`ok ${msg}`);\n');
+  writeFileSync(join(r.dir, "scripts", "report.ts"), 'console.error("usage: report <from> <to>");\n');
+  writeFileSync(join(r.dir, "art.build.mjs"), "x\n");
+  writeFileSync(join(r.dir, "src", "fx.ts"), ['console.warn(`fx.json: ${e.message}`);', "pending.delete(id);", "ctx.save();", "// writeFileSync(old) was here", "export const fx = 1;", ""].join("\n"));
+  writeFileSync(join(r.dir, "index.html"), "<style>\n/* 게이지 0 컷은 포인터를 받는다 */\n#faint { pointer-events: auto; }\n</style>\n");
+  r.git("add", "-A");
+  r.git("commit", "-qm", "previews and tools");
+  const pass = r.run(["gate", "--base", "main"]);
+  assert.equal(pass.code, 0, pass.out);
+  // The bundle still reads them wide: the session there drops what is not a choice.
+  assert.ok(JSON.parse(r.run(["choices", "--base", "main"]).out).count > 0);
+  writeFileSync(join(r.dir, "src", "orders.ts"), ["await db.orders.delete(id);", "logger.info(`order ${id}`);", ""].join("\n"));
+  r.git("add", "-A");
+  r.git("commit", "-qm", "orders");
+  const fail = r.run(["gate", "--base", "main"]);
+  assert.equal(fail.code, 1, fail.out);
+  assert.match(fail.out, /data\s+src\/orders\.ts:1/);
+});
+
 test("gate writes its verdict to the GitHub step summary", () => {
   const r = repo();
   work(r);
