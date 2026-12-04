@@ -1157,7 +1157,7 @@ function lineKind(file, line) {
 // (a logger still counts), and reads .save( .put( .insert( .upsert( .delete( only on a store-like receiver or after
 // await, and a dependency file's line only for a package that is new to the file, not a version change. A file write,
 // a path from the environment, a schema, money and the rest stay as the bundle reads them.
-const DEV_FILE = /(^|\/)(scripts?|tools?|docs?|examples?|bench(marks?)?|fixtures?)\/|(^|\/)[\w.-]*(preview|test-?kit|test-?utils?)[\w.-]*\.(m?[jt]sx?|cjs|py)$|(^|\/)(build|[\w-]+\.config)\.(m?[jt]s|cjs)$/i;
+const DEV_FILE = /(^|\/)(scripts?|tools?|docs?|examples?|bench(marks?)?|fixtures?|e2e|playwright|cypress|__mocks__|mocks?|stories|storybook|seeds?)\/|(^|\/)[\w.-]*(preview|test-?kit|test-?utils?|\.e2e|\.stories|\.mocks?|seed)[\w.-]*\.(m?[jt]sx?|cjs|py)$|(^|\/)(build|(vite|vitest|jest|eslint|prettier|tailwind|postcss|babel|webpack|rollup|tsup|esbuild|playwright|cypress|biome|commitlint|lint-staged|stylelint|karma|turbo|knip|svelte|astro|vitepress|storybook)\.config)\.(m?[jt]s|cjs)$/i;
 const COMMENT_LINE = /^\s*(\/\/|\/\*|\*|<!--|#(\s|$)|--\s)/;
 const STORE_CALL = /([\w$.\]\)]+)\.(insert|upsert|save|put|delete)\s*\(/gi;
 const STORE_LIKE = /\b(db|database|repo\w*|repository|model|collection|table|store|storage|client|prisma|knex|supabase|firestore|redis|s3|bucket|bigquery|kv)\b/i;
@@ -1187,11 +1187,40 @@ const gateKindOf = (diff) => {
   const removed = removedDeps(diff);
   return (file, line) => (DEPS_FILE.test(file) && removed.get(file)?.has(DEP_NAME.exec(line)?.[1]) ? null : gateKind(file, line));
 };
+// 0.25.1: on other teams' merged pull requests (cal.com, inbox-zero, beaket), the gate above still held back a third to a half,
+// mostly for what a screen shows (class names, labels), a logger's line, the browser's own storage and import lines, while
+// every change those teams had to fix after the merge was a database's structure. So the gate keeps a database's
+// structure, money, what is sent to an outside service and data a server keeps, and leaves what a screen shows to review,
+// except an email's sender, subject and recipients. A framework's config that runs in production (next.config and the
+// like) is read; only a build or test tool's config is left out. Code that starts using an outside service's key or
+// address (a name ending in _DSN, _API_KEY, _SECRET, _WEBHOOK_URL, _ACCESS_TOKEN) counts as an outside service.
+const EMAIL_FILE = /(^|\/)[^/]*(e-?mail|mail(er)?|reminder|notification|newsletter)[^/]*$|(^|\/)(e-?mails?|mail(er)?|notifications?)\//i;
+const EMAIL_HEADER = /\b(from|sender(Name)?|replyTo|reply_to|subject|to|cc|bcc)\s*:/;
+const SEND_URL = /\b(request|post|put|patch|endpoint|base_?url|api_?url|webhook|hook|host|origin|server|uri|dsn|callback)\w*\b|https?:\/\/[^\s"'`]*\/(api|v\d+|hooks?|webhooks?|graphql|rpc)\b|https?:\/\/api\./i;
+const OUTSIDE_KEY = /\b[A-Z][A-Z0-9_]*_(DSN|API_KEY|SECRET(_KEY)?|WEBHOOK(_URL)?|ACCESS_TOKEN|CLIENT_SECRET)\b/;
+const IMPORT_LINE = /^\s*(import\s|import\{|export\s+(type\s+)?(\*|\{[^}]*\})\s+from\s|from\s+[\w.]+\s+import\s)/;
+// Text a screen or a translation shows (a .po file, a locales/ folder) is left to review even when it reads like money or a
+// delete; a field declared with only a type or a flag (subject: string;, sender: true,) is not an email's header; a "$1"
+// is a shell's argument, not a price; a window's postMessage stays in the browser.
+const TEXT_FILE = /\.(po|pot|xliff|arb|strings)$|(^|\/)(locales?|i18n|translations?|lang)\//i;
+const TYPE_ONLY = /:\s*(string|number|boolean|true|false|null|undefined)\b[\s|a-z]*[;,]?\s*$/;
 function gateKind(file, line) {
-  if (DEV_FILE.test(file) || COMMENT_LINE.test(line)) return null;
-  let rest = line.replace(/\bconsole\.(log|info|warn|error|debug)\s*\(/g, "(");
+  if (DEV_FILE.test(file) || TEXT_FILE.test(file) || COMMENT_LINE.test(line) || IMPORT_LINE.test(line)) return null;
+  let rest = line
+    .replace(/\b(console\.(log|info|warn|error|debug)|(this\.)?(logger|log)\.\w+)\s*\(.*$/, "")
+    .replace(/\b(window\.)?(localStorage|sessionStorage)\b/g, "browser")
+    .replace(/\.postMessage\s*\(/g, "(")
+    .replace(/\$\d\b/g, "");
+  if (TYPE_ONLY.test(rest) && EMAIL_HEADER.test(rest)) return null;
   if (!/\bawait\b/.test(rest)) rest = rest.replace(STORE_CALL, (m, recv, method) => (STORE_LIKE.test(recv) ? m : `${recv}(`));
-  return lineKind(file, rest);
+  if (EMAIL_FILE.test(file) && EMAIL_HEADER.test(rest)) return "seen";
+  const kind = lineKind(file, rest);
+  if ((kind === "seen" || kind === "money") && UI_FILE.test(file)) return null;
+  // An address alone (a guide's link, a homepage) sends nothing: an address counts when the line calls it or names it
+  // as where requests go (an API's or webhook's address, a host or endpoint).
+  if (kind === "outside" && !DEPS_FILE.test(file) && !/\b(fetch|axios(\.\w+)?|got|ky)\s*\(/.test(rest) && !SEND_URL.test(rest)) return OUTSIDE_KEY.test(rest) ? "outside" : null;
+  if (!kind && OUTSIDE_KEY.test(rest)) return "outside";
+  return kind;
 }
 
 // The changed lines of the kinds people care about, from a unified diff: one hit per kind for lines of the same

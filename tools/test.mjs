@@ -296,6 +296,30 @@ test("gate leaves out developer-only files, comments, console output and a Map's
   assert.match(fail.out, /data\s+src\/orders\.ts:1/);
 });
 
+test("gate holds back for structure, money and what is sent out, not for what a screen shows", () => {
+  const r = repo();
+  mkdirSync(join(r.dir, "src", "emails"), { recursive: true });
+  mkdirSync(join(r.dir, "locales", "en"), { recursive: true });
+  writeFileSync(join(r.dir, "src", "Shell.tsx"), ['<div className="sticky top-0 z-10 md:fixed">', '<p>Pick a plan to upgrade</p>', ""].join("\n"));
+  writeFileSync(join(r.dir, "src", "Plan.tsx"), ['<p>No charge was made.</p>', ""].join("\n"));
+  writeFileSync(join(r.dir, "locales", "en", "messages.po"), 'msgid "No emails to delete from {name}"\n');
+  writeFileSync(join(r.dir, "src", "links.ts"), ['export const GUIDE = "https://claraconverts.com/guide/cal-com";', 'import { price } from "./price";', 'logger.info("invoice.upcoming handled");', 'localStorage.setItem("theme", t);', ""].join("\n"));
+  writeFileSync(join(r.dir, "release.sh"), 'local app="$1" helper\n');
+  writeFileSync(join(r.dir, "src", "emails", "types.ts"), ["subject: string;", "sender: true,", ""].join("\n"));
+  r.git("add", "-A");
+  r.git("commit", "-qm", "screens");
+  const pass = r.run(["gate", "--base", "main"]);
+  assert.equal(pass.code, 0, pass.out);
+  writeFileSync(join(r.dir, "next.config.ts"), ["const on = process.env.NEXT_PUBLIC_SENTRY_DSN && rate > 0;", ""].join("\n"));
+  writeFileSync(join(r.dir, "src", "emails", "reminder.ts"), ["  sender: evt.hideOrganizerEmail ? SENDER_NAME : sender,", ""].join("\n"));
+  r.git("add", "-A");
+  r.git("commit", "-qm", "sentry and sender");
+  const fail = r.run(["gate", "--base", "main"]);
+  assert.equal(fail.code, 1, fail.out);
+  assert.match(fail.out, /outside\s+next\.config\.ts:1/);
+  assert.match(fail.out, /seen\s+src\/emails\/reminder\.ts:1/);
+});
+
 test("gate counts a new package, not a version change of one already listed", () => {
   const r = repo();
   writeFileSync(join(r.dir, "package.json"), '{\n  "devDependencies": {\n    "typescript-eslint": "^8.73.0",\n    "vitest": "^5.1.0"\n  }\n}\n');
