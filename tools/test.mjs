@@ -389,23 +389,120 @@ test("gate writes its verdict to the GitHub step summary", () => {
   assert.match(readFileSync(summary, "utf8"), /### Beaket: who chose/);
 });
 
-test("a repository that keeps its decision records in docs/adr gets them there, named as its own are", () => {
+// A repository that keeps its own decision records in docs/adr (0.27), as a team does before Beaket.
+function adrRepo({ numberedTitles = false } = {}) {
   const r = repo({ decisions: false });
   mkdirSync(join(r.dir, "docs", "adr"), { recursive: true });
-  writeFileSync(join(r.dir, "docs", "adr", "0001-use-postgres.md"), "# Use Postgres\n\n- Date: 2026-10-01\n- Status: accepted\n");
-  writeFileSync(join(r.dir, "docs", "adr", "0002-keep-orders.md"), "# Keep orders a year\n\nDate: 2026-11-01\n");
+  writeFileSync(join(r.dir, "docs", "adr", "0001-use-postgres.md"), `# ${numberedTitles ? "1. " : ""}Use Postgres\n\nDate: 2026-10-01\n\n## Status\n\nAccepted\n\n## Context\n\nWe need a database.\n\n## Decision\n\nPostgres.\n\n## Consequences\n\nOne more service.\n`);
+  writeFileSync(join(r.dir, "docs", "adr", "0002-keep-orders.md"), `# ${numberedTitles ? "2. " : ""}Keep orders a year\n\nDate: 2026-11-01\n\n## Status\n\nAccepted\n`);
   writeFileSync(join(r.dir, "docs", "adr", "README.md"), "# Decisions\n");
   r.git("add", "-A");
   r.git("commit", "-qm", "adr");
+  return r;
+}
+const adr = (r) => readdirSync(join(r.dir, "docs", "adr")).filter((f) => /^\d{4}-/.test(f));
+
+test("a folder of the team's own decision records does not turn Beaket on by itself", () => {
+  const r = adrRepo();
+  assert.equal(r.run(["session-start"]).out, "");
+  assert.equal(r.run(["bundle-rule"]).out, "");
+  assert.equal(r.run(["plain-words"]).out, "");
+  const next = r.run(["next"]);
+  assert.equal(next.code, 2);
+  assert.match(next.err, /not on in this repository/);
+  assert.match(r.run(["bundle-record", "-"], BUNDLE).err, /not on in this repository/);
+  assert.deepEqual(adr(r), ["0001-use-postgres.md", "0002-keep-orders.md"]);
+  assert.equal(existsSync(join(r.dir, ".cfg")), false, "nothing kept on this machine");
+  // The check before the merge still runs, and offers the team's folder first for the record.
   work(r);
-  assert.match(r.run(["gate", "--base", "main"]).out, /under docs\/adr\//);
-  const out = r.run(["bundle-record", "-"], BUNDLE);
-  assert.equal(out.code, 0, out.err);
-  assert.match(out.out, /^Wrote docs\/adr\/0003-주문을-파일에-저장하기로\.md/);
-  assert.equal(existsSync(join(r.dir, "decisions")), false, "no decisions/ folder beside the team's own");
-  assert.match(r.run(["gate", "--base", "main"]).out, /^Pass: docs\/adr\/0003-주문을-파일에-저장하기로\.md keeps who chose what/);
+  assert.match(r.run(["gate", "--base", "main"]).out, /in the folder the author picks .*docs\/adr\/ \(2 decision record\(s\).*then decisions\/ \(a new folder\)/);
+});
+
+test("turned on here, the first record asks where once; after it, the records decide, for everyone", () => {
+  const r = adrRepo();
+  const on = r.run(["on"]);
+  assert.equal(on.code, 0, on.err);
+  assert.match(on.out, /nothing was written to the repository/);
+  assert.equal(r.git("status", "--porcelain").includes("docs/"), false);
+  assert.match(r.run(["session-start"]).out, /ask the person once where to keep .*docs\/adr\/ \(2 decision record\(s\).*then decisions\/ \(a new folder\)/);
+  assert.match(r.run(["status"]).out, /ask the person once where/);
+  assert.match(r.run(["bundle-rule"]).out, /--folder/);
+  // Before the first record: asked, with the team's own folder offered first.
+  const ask = r.run(["bundle-record", "-"], BUNDLE);
+  assert.notEqual(ask.code, 0);
+  assert.match(ask.err, /Ask the person once.*docs\/adr\/ \(2 decision record\(s\).*then decisions\/.*--folder/);
+  assert.deepEqual(adr(r), ["0001-use-postgres.md", "0002-keep-orders.md"]);
+  assert.match(r.run(["bundle-record", "-", "--folder", "../elsewhere"], BUNDLE).err, /inside the repository/);
+  // The answer, once: the record is numbered as the team's are.
+  const first = r.run(["bundle-record", "--folder", "docs/adr", "-"], BUNDLE);
+  assert.equal(first.code, 0, first.err);
+  assert.match(first.out, /^Wrote docs\/adr\/0003-주문을-파일에-저장하기로\.md/);
+  assert.equal(existsSync(join(r.dir, "decisions")), false, "no decisions/ beside the team's own");
+  // The record, not yet committed, already answers the question: the next one is not asked, and another folder is refused.
   assert.match(r.run(["session-start"]).out, /in docs\/adr\/ at the root of the repository/);
-  assert.match(JSON.parse(r.run(["next"]).out.replace(/^[^{]*/, "")).file, /^docs\/adr\/0003-/);
+  assert.match(r.run(["bundle-record", "--folder", "decisions", "-"], BUNDLE).err, /in docs\/adr\/ already/);
+  const second = r.run(["bundle-record", "-"], BUNDLE.replace("주문을 파일에 저장하기로", "주문을 하루 보관하기로"));
+  assert.equal(second.code, 0, second.err);
+  assert.match(second.out, /^Wrote docs\/adr\/0004-/);
+  work(r);
+  assert.match(r.run(["gate", "--base", "main"]).out, /^Pass: docs\/adr\/0003-주문을-파일에-저장하기로\.md, docs\/adr\/0004-/);
+  assert.match(JSON.parse(r.run(["next"]).out.replace(/^[^{]*/, "")).file, /^docs\/adr\/000[34]-/);
+  // A teammate's machine, never turned on: the records (committed with the change) turn Beaket on there and say where new ones go.
+  assert.equal(r.git("status", "--porcelain", "docs"), "");
+  assert.equal(r.run(["off"]).code, 0);
+  assert.match(r.run(["off"]).out, /stays on .*docs\/adr\//);
+  assert.match(r.run(["session-start"]).out, /in docs\/adr\/ at the root of the repository/);
+  const third = r.run(["bundle-record", "-"], BUNDLE.replace("주문을 파일에 저장하기로", "주문 메일을 보내기로"));
+  assert.equal(third.code, 0, third.err);
+  assert.match(third.out, /^Wrote docs\/adr\/0005-/);
+});
+
+test("a handed question asks where too, before the first record", () => {
+  const r = adrRepo();
+  r.run(["on"]);
+  assert.match(r.run(["hand", "-"], CARD).err, /Ask the person once/);
+  const h = r.run(["hand", "--folder", "docs/adr", "-"], CARD);
+  assert.equal(h.code, 0, h.err);
+  assert.match(h.out, /docs\/adr\/0003-/);
+  assert.match(r.run(["status"]).out, /records are kept in .*docs\/adr/);
+});
+
+test("an ADR folder that numbers its titles gets the number in the record's title too", () => {
+  const r = adrRepo({ numberedTitles: true });
+  r.run(["on"]);
+  const out = r.run(["bundle-record", "--folder", "docs/adr", "-"], BUNDLE);
+  assert.equal(out.code, 0, out.err);
+  assert.match(readFileSync(join(r.dir, "docs", "adr", "0003-주문을-파일에-저장하기로.md"), "utf8"), /^# 3\. 주문을 파일에 저장하기로 했어요$/m);
+});
+
+test("records in two folders: new ones go to the one with the most, and the session says so", () => {
+  const r = repo();
+  r.run(["bundle-record", "-"], BUNDLE);
+  r.run(["bundle-record", "-"], BUNDLE.replace("주문을 파일에 저장하기로", "주문을 하루 보관하기로"));
+  mkdirSync(join(r.dir, "docs", "adr"), { recursive: true });
+  const [one] = r.records();
+  writeFileSync(join(r.dir, "docs", "adr", "0001-other.md"), r.read(one));
+  const start = r.run(["session-start"]).out;
+  assert.match(start, /more than one folder: decisions\/ \(2\), docs\/adr\/ \(1\)\. New ones go to decisions\//);
+  const out = r.run(["bundle-record", "-"], BUNDLE.replace("주문을 파일에 저장하기로", "주문 메일을 보내기로"));
+  assert.match(out.out, /^Wrote decisions\//);
+});
+
+test("a Beaket record is known by its shape: not the team's own ADRs, not an ignored file", () => {
+  const r = adrRepo();
+  mkdirSync(join(r.dir, "notes"), { recursive: true });
+  writeFileSync(join(r.dir, ".gitignore"), "notes/\n");
+  writeFileSync(join(r.dir, "notes", "draft.md"), "# 주문\n\n## 상황\n주문\n\n## 고를 것\n어디?\n");
+  writeFileSync(join(r.dir, "docs", "adr", "0003-한국어.md"), "# 주문 저장\n\n## 상태\n승인\n\n## 상황\n주문\n\n## 결정\n파일\n\n## 결과\n빠름\n");
+  assert.equal(r.run(["session-start"]).out, "", "an ignored file or the team's own ADRs, in English or Korean, turn nothing on");
+  // A record of the oldest template (Decision, Why, Talked with, Rejected, Still open, Revisit when) is Beaket's.
+  const old = adrRepo();
+  writeFileSync(join(old.dir, "docs", "adr", "0003-old.md"), "# Keep orders in a file\n\n- Date: 2026-10-21\n\n## Decision\nA file.\n\n## Why\nFew orders.\n\n## Talked with\n- Dana\n\n## Revisit when\n- orders grow\n");
+  assert.match(old.run(["session-start"]).out, /in docs\/adr\/ at the root of the repository/);
+  // The same shape, committed anywhere in the repository, is Beaket's record, whatever the folder.
+  mkdirSync(join(r.dir, "design", "choices"), { recursive: true });
+  writeFileSync(join(r.dir, "design", "choices", "orders.md"), "# 주문은 파일에\n\n- Date: 2026-12-01\n\n## 상황\n주문\n\n## 고를 것\n어디?\n");
+  assert.match(r.run(["session-start"]).out, /in design\/choices\/ at the root of the repository/);
 });
 
 test("next, close and reopen work on decisions/ without a team", () => {
@@ -429,7 +526,7 @@ test("next, close and reopen work on decisions/ without a team", () => {
   assert.match(r.run(["next"]).out, /Nothing is left to decide/);
 });
 
-test("without a decisions/ folder or a team, next says why and the hooks stay silent", () => {
+test("without a decisions/ folder, a record or a team, next says why and the hooks stay silent", () => {
   const r = repo({ decisions: false });
   assert.equal(r.run(["next"]).code, 2);
   assert.equal(r.run(["bundle-rule"]).out, "");
