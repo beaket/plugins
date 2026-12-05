@@ -41,12 +41,19 @@ function repo({ decisions = true } = {}) {
   return { dir, git, run, records, read };
 }
 
-// A change with a data path, a file write, a price and a timeout: three places hard to undo and one default.
+// A change that adds a table to the database: a Prisma model and its migration.
 function work(r) {
-  writeFileSync(join(r.dir, "store.js"), ['const DATA_DIR = process.env.DATA_DIR ?? "./data";', 'fs.writeFileSync(join(DATA_DIR, "orders.json"), body);', "const price = 1200;", "", "", "", "const TIMEOUT_MS = 3000;", ""].join("\n"));
+  mkdirSync(join(r.dir, "prisma", "migrations", "20261205000000_orders"), { recursive: true });
+  writeFileSync(join(r.dir, "prisma", "schema.prisma"), ['datasource db {\n  provider = "postgresql"\n}', "", "model Order {", "  id    Int @id", "  price Int", "}", ""].join("\n"));
+  writeFileSync(join(r.dir, "prisma", "migrations", "20261205000000_orders", "migration.sql"), 'CREATE TABLE "Order" ("id" INTEGER PRIMARY KEY, "price" INTEGER);\n');
+  writeFileSync(join(r.dir, "store.js"), ["const price = 1200;", "const TIMEOUT_MS = 3000;", ""].join("\n"));
   r.git("add", "-A");
   r.git("commit", "-qm", "store orders");
 }
+
+// The Korean words a record's Who chose lines are written in.
+const K = { data: "남기거나 보내는 데이터", money: "돈", seen: "고객에게 보이는 것", outside: "외부 서비스", default: "기본값" };
+const line = (who, from, kind, how, words) => `- ${who} · ${from === "card" ? "만들기 전에 물음" : "작업 끝에 물음"} · ${K[kind]} · ${how} · ${words}`;
 
 const BUNDLE = `title: 주문을 파일에 저장하기로 했어요
 happened: 주문을 서버의 파일에 저장해요. 가격은 1200원이에요.
@@ -104,14 +111,16 @@ test("bundle-record keeps who chose each choice: asked and answered, skipped, no
   assert.match(text, /^## 누가 정했나$/m);
   // Hardest to undo first, as the bundle asks them: data, data, money, seen; then outside, in the second bundle.
   const trail = text.split("## 누가 정했나\n")[1].trim().split("\n");
+  // In the record's own language, so that it reads without Beaket.
   assert.deepEqual(trail, [
-    "- person · bundle · data · changed · 주문을 서버 파일에 저장해요",
-    "- person · bundle · data · changed · 주문 기록을 남겨요",
-    "- handed · bundle · money · handed · 가격을 1200원으로 해요",
-    "- ai · bundle · seen · skipped · 고객에게 확인 메일을 보내요",
-    "- ai · bundle · outside · skipped · 외부 결제 서비스를 불러요",
-    "- person · bundle · default · kept · 기다리는 시간을 3초로 해요",
+    line("사람", "bundle", "data", "바꿈", "주문을 서버 파일에 저장해요"),
+    line("사람", "bundle", "data", "바꿈", "주문 기록을 남겨요"),
+    line("팀에 넘김", "bundle", "money", "넘김", "가격을 1200원으로 해요"),
+    line("AI 혼자", "bundle", "seen", "답 안 함", "고객에게 확인 메일을 보내요"),
+    line("AI 혼자", "bundle", "outside", "답 안 함", "외부 결제 서비스를 불러요"),
+    line("사람", "bundle", "default", "그대로 둠", "기다리는 시간을 3초로 해요"),
   ]);
+  assert.doesNotMatch(text, /Beaket/, "nothing in the record needs Beaket to be read");
   assert.match(text, /^- 주문을 서버 파일에 저장해요: 데이터베이스\(으\)로 바꿔요$/m);
   assert.match(text, /^- 주문 기록을 남겨요: 바꿔요: 기록은 남기지 않아요$/m);
   assert.match(text, /^## 아직 안 정한 것\n- 가격을 1200원으로 해요$/m);
@@ -167,10 +176,10 @@ test("a second bundle asks the choices hard to undo past the first four; default
   assert.match(r.read(r.records()[0]), /^## 왜\n이유는 따로 말하지 않았어요 \(고른 사람: 박서연\)\.$/m);
   const trail = r.read(r.records()[0]).split("## 누가 정했나\n")[1].trim().split("\n");
   assert.deepEqual(trail.slice(4), [
-    "- person · bundle · seen · kept · 선택 4",
-    "- ai · bundle · outside · skipped · 선택 5",
-    "- ai · bundle · default · not asked · 기다리는 시간을 3초로 해요",
-    "- ai · bundle · default · not asked · 다시 시도는 5번까지 해요",
+    line("사람", "bundle", "seen", "그대로 둠", "선택 4"),
+    line("AI 혼자", "bundle", "outside", "답 안 함", "선택 5"),
+    line("AI 혼자", "bundle", "default", "묻지 않음", "기다리는 시간을 3초로 해요"),
+    line("AI 혼자", "bundle", "default", "묻지 않음", "다시 시도는 5번까지 해요"),
   ]);
   assert.match(r.run(["bundle-rule"]).out, /--round/);
 
@@ -178,7 +187,7 @@ test("a second bundle asks the choices hard to undo past the first four; default
   const withNone = answered.replace("kind: default\n", "kind: default\nanswer: none\n");
   const other = repo();
   assert.equal(other.run(["bundle-record", "-"], withNone).code, 0);
-  assert.match(other.read(other.records()[0]), /^- ai · bundle · default · not asked · 기다리는 시간을 3초로 해요$/m);
+  assert.ok(other.read(other.records()[0]).split("\n").includes(line("AI 혼자", "bundle", "default", "묻지 않음", "기다리는 시간을 3초로 해요")));
 });
 
 const CARDLESS4 = `change: 작은 변경
@@ -219,16 +228,17 @@ test("a card's record and a handed card get their Who chose line", () => {
   const t = r.run(["trail", join(r.dir, "decisions", "2026-12-07-주문은-파일에.md"), "card", "data"]);
   assert.equal(t.code, 0, t.err);
   r.run(["trail", join(r.dir, "decisions", "2026-12-07-주문은-파일에.md"), "card", "data"]);
-  assert.equal(r.read("2026-12-07-주문은-파일에.md").match(/person · card · data · chose · 주문은 서버의 파일에 저장하기로 했어요/g).length, 1, "trail is not written twice");
+  assert.equal(r.read("2026-12-07-주문은-파일에.md").split("\n").filter((l) => l === line("사람", "card", "data", "골랐음", "주문은 서버의 파일에 저장하기로 했어요")).length, 1, "trail is not written twice");
   const h = r.run(["hand", "-"], CARD);
   assert.equal(h.code, 0, h.err);
   const handed = r.records().find((f) => f.includes("어디에-저장할까요"));
-  assert.match(r.read(handed), /^- handed · card · data · handed · 주문을 어디에 저장할까요\?$/m);
+  assert.ok(r.read(handed).split("\n").includes(line("팀에 넘김", "card", "data", "넘김", "주문을 어디에 저장할까요?")));
 });
 
 test("tally counts hard-to-undo choices by who, within dates", () => {
   const r = repo();
   r.run(["bundle-record", "-"], BUNDLE);
+  // Lines as 0.25 wrote them, in English words, are counted as before.
   writeFileSync(join(r.dir, "decisions", "2026-12-08-a.md"), "# A\n\n- Date: 2026-12-08\n\n## 누가 정했나\n- person · card · money · chose · A\n");
   writeFileSync(join(r.dir, "decisions", "2026-11-01-old.md"), "# Old\n\n- Date: 2026-11-01\n\n## Who chose\n- ai · bundle · data · skipped · old\n");
   writeFileSync(join(r.dir, "decisions", "2026-12-09-plain.md"), "# Plain\n\n- Date: 2026-12-09\n");
@@ -245,14 +255,16 @@ test("tally counts hard-to-undo choices by who, within dates", () => {
 test("gate before the merge: fails without a record, passes with one, with none to check, or with nothing hard to undo", () => {
   const r = repo();
   assert.equal(r.run(["gate", "--base", "main"]).code, 0, "nothing changed");
-  writeFileSync(join(r.dir, "limits.js"), "const RETRY_LIMIT = 5;\n");
+  writeFileSync(join(r.dir, "limits.js"), "const RETRY_LIMIT = 5;\nconst price = 1200;\n");
   r.git("add", "-A");
   r.git("commit", "-qm", "limit");
-  assert.match(r.run(["gate", "--base", "main"]).out, /^Pass: no changed line of a kind hard to undo \(1 default/);
+  assert.match(r.run(["gate", "--base", "main"]).out, /^Pass: no change to a database's structure and no new call to an outside service\./);
   work(r);
   const fail = r.run(["gate", "--base", "main"]);
   assert.equal(fail.code, 1);
-  assert.match(fail.out, /money\s+store\.js:3/);
+  assert.match(fail.out, /schema\s+prisma\/migrations\/20261205000000_orders\/migration\.sql\s+prisma migration: added/);
+  assert.match(fail.out, /schema\s+prisma\/schema\.prisma:5\s+Prisma model Order added/);
+  assert.match(fail.out, /under decisions\//);
   // Untracked, then committed: the record is found either way, a Korean file name included.
   r.run(["bundle-record", "-"], BUNDLE);
   const pass = r.run(["gate", "--base", "main"]);
@@ -272,70 +284,100 @@ test("gate before the merge: fails without a record, passes with one, with none 
   assert.match(none.out, /Beaket-Choices: none/);
 });
 
-test("gate leaves out developer-only files, comments, console output and a Map's own methods, not a real write", () => {
+// A repository with a database, from main: Prisma (with its migrations) and Drizzle, whose config names its schema.
+function withDatabase(r) {
+  mkdirSync(join(r.dir, "prisma", "migrations", "20261101000000_init"), { recursive: true });
+  mkdirSync(join(r.dir, "src", "db"), { recursive: true });
+  mkdirSync(join(r.dir, "src", "forms"), { recursive: true });
+  writeFileSync(join(r.dir, "prisma", "schema.prisma"), ["model Order {", "  id    Int @id", "  price Int", "  // what the customer paid", "  paid  Boolean @default(false)", "}", ""].join("\n"));
+  writeFileSync(join(r.dir, "prisma", "migrations", "20261101000000_init", "migration.sql"), 'CREATE TABLE "Order" ("id" INTEGER PRIMARY KEY);\n');
+  writeFileSync(join(r.dir, "drizzle.config.ts"), 'export default { schema: "./src/db/schema.ts", out: "./drizzle" };\n');
+  writeFileSync(join(r.dir, "src", "db", "schema.ts"), 'export const users = pgTable("users", { id: serial("id") });\n');
+  writeFileSync(join(r.dir, "src", "forms", "schema.ts"), "export const order = z.object({ price: z.number() });\n");
+  r.git("add", "-A");
+  r.git("commit", "-qm", "database");
+  r.git("checkout", "-qb", "change");
+}
+
+test("gate reads a database's structure where the project's own tools say it is, not words in lines or paths", () => {
   const r = repo();
-  mkdirSync(join(r.dir, "docs", "design"), { recursive: true });
-  mkdirSync(join(r.dir, "scripts"), { recursive: true });
-  mkdirSync(join(r.dir, "src"), { recursive: true });
-  writeFileSync(join(r.dir, "docs", "design", "hanger-preview.mjs"), 'writeFileSync(join(HERE, "hanger-4x.png"), png);\nconsole.log(`ok ${msg}`);\n');
-  writeFileSync(join(r.dir, "scripts", "report.ts"), 'console.error("usage: report <from> <to>");\n');
-  writeFileSync(join(r.dir, "art.build.mjs"), "x\n");
-  writeFileSync(join(r.dir, "src", "fx.ts"), ['console.warn(`fx.json: ${e.message}`);', "pending.delete(id);", "ctx.save();", "// writeFileSync(old) was here", "export const fx = 1;", ""].join("\n"));
-  writeFileSync(join(r.dir, "index.html"), "<style>\n/* 게이지 0 컷은 포인터를 받는다 */\n#faint { pointer-events: auto; }\n</style>\n");
+  withDatabase(r);
+  // Words that read like a database, money, data or sending, with no change to the structure: all pass.
+  writeFileSync(join(r.dir, "prisma", "schema.prisma"), ["model Order {", "  // what the customer paid, true once Stripe says so", "  paid   Boolean   @default(false)", "  id     Int  @id", "  price  Int", "}", ""].join("\n"));
+  writeFileSync(join(r.dir, "src", "forms", "schema.ts"), "export const order = z.object({ price: z.number(), currency: z.string() });\n");
+  writeFileSync(join(r.dir, "src", "Table.tsx"), ['<button>Add column</button>', '<p>billing: {invoice.amount} USD</p>', ""].join("\n"));
+  writeFileSync(join(r.dir, "src", "orders.ts"), ['const price = 1200;', 'fs.writeFileSync(join(process.env.DATA_DIR ?? "./data", "orders.json"), body);', "await db.orders.delete(id);", 'await fetch("/api/orders", { method: "POST" });', 'const GUIDE = "https://example.org/guide";', 'const KEY = process.env.STRIPE_SECRET;', ""].join("\n"));
+  mkdirSync(join(r.dir, "scripts", "migrations"), { recursive: true });
+  writeFileSync(join(r.dir, "scripts", "migrations", "backfill.ts"), "await prisma.order.updateMany({ data: { paid: true } });\n");
   r.git("add", "-A");
-  r.git("commit", "-qm", "previews and tools");
-  const pass = r.run(["gate", "--base", "main"]);
+  r.git("commit", "-qm", "words only");
+  const pass = r.run(["gate", "--base", "work"]);
   assert.equal(pass.code, 0, pass.out);
-  // The bundle still reads them wide: the session there drops what is not a choice.
-  assert.ok(JSON.parse(r.run(["choices", "--base", "main"]).out).count > 0);
-  writeFileSync(join(r.dir, "src", "orders.ts"), ["await db.orders.delete(id);", "logger.info(`order ${id}`);", ""].join("\n"));
-  r.git("add", "-A");
-  r.git("commit", "-qm", "orders");
-  const fail = r.run(["gate", "--base", "main"]);
-  assert.equal(fail.code, 1, fail.out);
-  assert.match(fail.out, /data\s+src\/orders\.ts:1/);
+
+  // A column added: the model, by its own line.
+  writeFileSync(join(r.dir, "prisma", "schema.prisma"), ["model Order {", "  id    Int @id", "  price Int", "  paid  Boolean @default(false)", "  refundedAt DateTime?", "}", ""].join("\n"));
+  r.git("commit", "-qam", "refunds");
+  const field = r.run(["gate", "--base", "work"]);
+  assert.equal(field.code, 1, field.out);
+  assert.match(field.out, /schema\s+prisma\/schema\.prisma:1\s+Prisma model Order changed/);
+  assert.doesNotMatch(field.out, /forms|orders\.ts|Table\.tsx/);
+  r.git("reset", "-q", "--hard", "HEAD~1");
+
+  // The schema file the Drizzle config names, but not another file called schema.ts.
+  writeFileSync(join(r.dir, "src", "db", "schema.ts"), 'export const users = pgTable("users", { id: serial("id"), email: text("email") });\n');
+  r.git("commit", "-qam", "email");
+  assert.match(r.run(["gate", "--base", "work"]).out, /schema\s+src\/db\/schema\.ts\s+drizzle schema changed/);
+  r.git("reset", "-q", "--hard", "HEAD~1");
+
+  // A migration renamed, with not a line of it changed: the order migrations run in changes.
+  r.git("mv", "prisma/migrations/20261101000000_init", "prisma/migrations/20261205000000_init");
+  r.git("commit", "-qm", "rename");
+  const renamed = r.run(["gate", "--base", "work"]);
+  assert.equal(renamed.code, 1, renamed.out);
+  assert.match(renamed.out, /renamed 20261101000000_init\/migration\.sql to 20261205000000_init\/migration\.sql, which changes the order migrations run in/);
 });
 
-test("gate holds back for structure, money and what is sent out, not for what a screen shows", () => {
+test("gate counts an outside service's SDK the code starts to call, not a new package or a version bump", () => {
   const r = repo();
-  mkdirSync(join(r.dir, "src", "emails"), { recursive: true });
-  mkdirSync(join(r.dir, "locales", "en"), { recursive: true });
-  writeFileSync(join(r.dir, "src", "Shell.tsx"), ['<div className="sticky top-0 z-10 md:fixed">', '<p>Pick a plan to upgrade</p>', ""].join("\n"));
-  writeFileSync(join(r.dir, "src", "Plan.tsx"), ['<p>No charge was made.</p>', ""].join("\n"));
-  writeFileSync(join(r.dir, "locales", "en", "messages.po"), 'msgid "No emails to delete from {name}"\n');
-  writeFileSync(join(r.dir, "src", "links.ts"), ['export const GUIDE = "https://claraconverts.com/guide/cal-com";', 'import { price } from "./price";', 'logger.info("invoice.upcoming handled");', 'localStorage.setItem("theme", t);', ""].join("\n"));
-  writeFileSync(join(r.dir, "release.sh"), 'local app="$1" helper\n');
-  writeFileSync(join(r.dir, "src", "emails", "types.ts"), ["subject: string;", "sender: true,", ""].join("\n"));
+  mkdirSync(join(r.dir, "src", "lib"), { recursive: true });
+  writeFileSync(join(r.dir, "package.json"), '{\n  "name": "shop",\n  "dependencies": {\n    "@sentry/node": "^8.0.0",\n    "nodemailer": "^6.9.0",\n    "zod": "^3.22.0"\n  }\n}\n');
+  writeFileSync(join(r.dir, "src", "lib", "mailer.ts"), ['import { createTransport } from "nodemailer";', "", "const make = () => createTransport({ host: process.env.SMTP_HOST });", "export const mailer = make();", ""].join("\n"));
+  writeFileSync(join(r.dir, "src", "welcome.ts"), ['import { mailer } from "./lib/mailer";', "export const welcome = (to) => mailer.sendMail({ to, subject: \"Welcome\" });", ""].join("\n"));
   r.git("add", "-A");
-  r.git("commit", "-qm", "screens");
-  const pass = r.run(["gate", "--base", "main"]);
-  assert.equal(pass.code, 0, pass.out);
-  writeFileSync(join(r.dir, "next.config.ts"), ["const on = process.env.NEXT_PUBLIC_SENTRY_DSN && rate > 0;", ""].join("\n"));
-  writeFileSync(join(r.dir, "src", "emails", "reminder.ts"), ["  sender: evt.hideOrganizerEmail ? SENDER_NAME : sender,", ""].join("\n"));
-  r.git("add", "-A");
-  r.git("commit", "-qm", "sentry and sender");
-  const fail = r.run(["gate", "--base", "main"]);
-  assert.equal(fail.code, 1, fail.out);
-  assert.match(fail.out, /outside\s+next\.config\.ts:1/);
-  assert.match(fail.out, /seen\s+src\/emails\/reminder\.ts:1/);
-});
+  r.git("commit", "-qm", "mail");
+  r.git("checkout", "-qb", "change");
 
-test("gate counts a new package, not a version change of one already listed", () => {
-  const r = repo();
-  writeFileSync(join(r.dir, "package.json"), '{\n  "devDependencies": {\n    "typescript-eslint": "^8.73.0",\n    "vitest": "^5.1.0"\n  }\n}\n');
+  // A version bump and a new package that is no outside service's SDK: pass.
+  writeFileSync(join(r.dir, "package.json"), '{\n  "name": "shop",\n  "dependencies": {\n    "@sentry/node": "^8.0.0",\n    "date-fns": "^4.1.0",\n    "nodemailer": "^6.10.0",\n    "zod": "^3.23.0"\n  }\n}\n');
+  // An error report goes to the team's own account at Sentry: no choice to hold the merge for.
+  writeFileSync(join(r.dir, "src", "errors.ts"), ['import * as Sentry from "@sentry/node";', "export const report = (e) => Sentry.captureException(e);", ""].join("\n"));
+  // Code moved from one changed file to another sends nothing new; a test's own calls run nowhere.
+  r.git("mv", "src/welcome.ts", "src/welcome-mail.ts");
+  writeFileSync(join(r.dir, "src", "welcome.test.ts"), ['import { mailer } from "./lib/mailer";', "mailer.verify();", ""].join("\n"));
   r.git("add", "-A");
-  r.git("commit", "-qm", "deps");
-  r.git("checkout", "-qb", "bump");
-  writeFileSync(join(r.dir, "package.json"), '{\n  "devDependencies": {\n    "typescript-eslint": "^8.74.0",\n    "vitest": "^5.2.0"\n  }\n}\n');
-  r.git("commit", "-qam", "bump");
-  const bump = r.run(["gate", "--base", "work"]);
-  assert.equal(bump.code, 0, bump.out);
-  writeFileSync(join(r.dir, "package.json"), '{\n  "devDependencies": {\n    "typescript-eslint": "^8.74.0",\n    "stripe": "^18.0.0",\n    "vitest": "^5.2.0"\n  }\n}\n');
-  r.git("commit", "-qam", "add stripe");
+  r.git("commit", "-qm", "bump and move");
+  const pass = r.run(["gate", "--base", "work"]);
+  assert.equal(pass.code, 0, pass.out);
+
+  // A new mail, sent through the repository's own wrapper of nodemailer.
+  writeFileSync(join(r.dir, "src", "refund.ts"), ['import { mailer } from "./lib/mailer";', "export const refunded = (to) => mailer.sendMail({ to, subject: \"Refunded\" });", "export const check = () => mailer.verify();", ""].join("\n"));
+  r.git("add", "-A");
+  r.git("commit", "-qm", "refund mail");
+  const mail = r.run(["gate", "--base", "work"]);
+  assert.equal(mail.code, 1, mail.out);
+  assert.match(mail.out, /outside\s+src\/refund\.ts:3\s+calls nodemailer: mailer\.verify/);
+
+  // A new outside service: its SDK listed, and the code calling it.
+  r.git("reset", "-q", "--hard", "HEAD~1");
+  writeFileSync(join(r.dir, "package.json"), '{\n  "name": "shop",\n  "dependencies": {\n    "@sentry/node": "^8.0.0",\n    "date-fns": "^4.1.0",\n    "nodemailer": "^6.10.0",\n    "stripe": "^18.0.0",\n    "zod": "^3.23.0"\n  }\n}\n');
+  writeFileSync(join(r.dir, "src", "pay.ts"), ['import Stripe from "stripe";', "const stripe = new Stripe(process.env.STRIPE_KEY);", "export const refund = (id) => stripe.refunds.create({ payment_intent: id });", ""].join("\n"));
+  r.git("add", "-A");
+  r.git("commit", "-qm", "stripe");
   const added = r.run(["gate", "--base", "work"]);
   assert.equal(added.code, 1, added.out);
-  assert.match(added.out, /outside\s+package\.json:4/);
-  assert.doesNotMatch(added.out, /typescript-eslint/);
+  assert.match(added.out, /outside\s+package\.json:7\s+new dependency on stripe/);
+  assert.match(added.out, /outside\s+src\/pay\.ts:2\s+calls stripe: new Stripe/);
+  assert.doesNotMatch(added.out, /date-fns|zod/);
 });
 
 test("gate writes its verdict to the GitHub step summary", () => {
@@ -345,6 +387,25 @@ test("gate writes its verdict to the GitHub step summary", () => {
   const out = spawnSync(process.execPath, [script, "gate", "--base", "main"], { cwd: r.dir, encoding: "utf8", env: { ...process.env, BEAKET_CONFIG_DIR: join(r.dir, ".cfg"), GITHUB_STEP_SUMMARY: summary } });
   assert.equal(out.status, 1);
   assert.match(readFileSync(summary, "utf8"), /### Beaket: who chose/);
+});
+
+test("a repository that keeps its decision records in docs/adr gets them there, named as its own are", () => {
+  const r = repo({ decisions: false });
+  mkdirSync(join(r.dir, "docs", "adr"), { recursive: true });
+  writeFileSync(join(r.dir, "docs", "adr", "0001-use-postgres.md"), "# Use Postgres\n\n- Date: 2026-10-01\n- Status: accepted\n");
+  writeFileSync(join(r.dir, "docs", "adr", "0002-keep-orders.md"), "# Keep orders a year\n\nDate: 2026-11-01\n");
+  writeFileSync(join(r.dir, "docs", "adr", "README.md"), "# Decisions\n");
+  r.git("add", "-A");
+  r.git("commit", "-qm", "adr");
+  work(r);
+  assert.match(r.run(["gate", "--base", "main"]).out, /under docs\/adr\//);
+  const out = r.run(["bundle-record", "-"], BUNDLE);
+  assert.equal(out.code, 0, out.err);
+  assert.match(out.out, /^Wrote docs\/adr\/0003-주문을-파일에-저장하기로\.md/);
+  assert.equal(existsSync(join(r.dir, "decisions")), false, "no decisions/ folder beside the team's own");
+  assert.match(r.run(["gate", "--base", "main"]).out, /^Pass: docs\/adr\/0003-주문을-파일에-저장하기로\.md keeps who chose what/);
+  assert.match(r.run(["session-start"]).out, /in docs\/adr\/ at the root of the repository/);
+  assert.match(JSON.parse(r.run(["next"]).out.replace(/^[^{]*/, "")).file, /^docs\/adr\/0003-/);
 });
 
 test("next, close and reopen work on decisions/ without a team", () => {
