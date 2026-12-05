@@ -22,7 +22,11 @@
 // `choices` and `hand` work on this machine alone; a record is shared as the code is, by committing it. A team is a
 // beta the person turns on with `team create` or `team join`. From 0.25, `next`, `close` and `reopen` read and write that
 // decisions/ folder too, every record of a choice says who chose it (Who chose), `tally` counts those lines, and `gate`
-// checks before the merge, in a repository's CI, that a change with a choice hard to undo carries that record.
+// checks before the merge, in a repository's CI, that a change with a choice hard to undo carries that record. From
+// 0.26 the folder is the one the repository already keeps its decision records in (docs/adr, docs/decisions and the
+// like) when it has one, a record's Who chose lines are in its own language, and `gate` reads the repository's
+// structure (its ORM and migration config, its dependency manifests and the calls into outside services' SDKs), not
+// words in lines or paths, with nothing kept in the repository for Beaket.
 //
 // The folder chooses the team, not the machine: a repository names its team in .beaket/team, and only
 // after the person trusted that file here (team use) does any command read or write that team. No file,
@@ -61,7 +65,7 @@ import { webcrypto as crypto, createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, posix, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_SERVER = "https://stg.beaket.com";
@@ -215,14 +219,18 @@ function folderTeam() {
   return { config, marker };
 }
 
-// Without a team (0.24): the repository's own decisions/ folder, read where it is, with nothing sent anywhere. The
-// folder is decisions/ at the root of the git repository the working directory is in, or in the working directory
-// outside one; it turns the session's rules on only when it is there, so that a repository without one hears nothing.
+// Without a team (0.24): the repository's own decision records, read where they are, with nothing sent anywhere. The
+// folder is at the root of the git repository the working directory is in, or in the working directory outside one;
+// it turns the session's rules on only when it is there, so that a repository without one hears nothing. 0.26: the
+// records are the team's own documents, so a folder the team already keeps its decision records in (docs/adr,
+// docs/decisions and the like) is used as it is, and decisions/ is made only where there is none.
+const RECORD_DIRS = ["decisions", "docs/decisions", "docs/adr", "docs/adrs", "doc/adr", "doc/decisions", "adr", "docs/architecture/decisions", "doc/architecture/decisions"];
+const recordDirIn = (root, isDir = (d) => existsSync(join(root, d)) && statSync(join(root, d)).isDirectory()) => RECORD_DIRS.find(isDir) ?? null;
 function localDecisions(from = process.cwd()) {
   const git = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: from, encoding: "utf8" });
   const root = (git.status === 0 && git.stdout.trim()) || from;
-  const dir = join(root, "decisions");
-  return existsSync(dir) && statSync(dir).isDirectory() ? { root, dir } : null;
+  const rel = recordDirIn(root);
+  return rel ? { root, dir: join(root, rel), rel } : null;
 }
 
 // The folder's mode: its trusted team ({ config, marker }), else its decisions/ folder ({ local, why }), else
@@ -234,8 +242,8 @@ function folderMode() {
   return local ? { ...team, local } : team;
 }
 
-// The records in a decisions/ folder, newest first, as the session is told of them: title, date, status and file.
-function localIndex(dir) {
+// The records in the records folder, newest first, as the session is told of them: title, date, status and file.
+function localIndex(dir, rel = "decisions") {
   return readdirSync(dir)
     .filter((f) => f.endsWith(".md"))
     .flatMap((f) => {
@@ -245,7 +253,7 @@ function localIndex(dir) {
       const title = shown(/^# (.+)$/m.exec(text)?.[1] ?? basename(f, ".md"), 80);
       const date = day(line(text, ["Date", "날짜", "日付"])) ?? headOf(text).day ?? day(f.slice(0, 10)) ?? statSync(file).mtime.toISOString().slice(0, 10);
       const status = shown(line(text, ["Status", "상태", "状態"]) ?? "decided", 20).toLowerCase();
-      return [{ file: `decisions/${shown(f, 80)}`, title, date, status }];
+      return [{ file: `${rel}/${shown(f, 80)}`, title, date, status }];
     })
     .sort((a, b) => b.date.localeCompare(a.date) || a.file.localeCompare(b.file))
     .slice(0, INDEX_SIZE);
@@ -1149,78 +1157,577 @@ function lineKind(file, line) {
   return null;
 }
 
-// What `gate` holds a merge back for (0.25): narrower than the bundle's kinds, since no session is there to drop
-// what is not a choice and a wrong stop blocks the merge. In a dry count on a team's 240 merged pull requests of a week,
-// 36 of the 38 the bundle's kinds stopped were not choices: preview and build scripts writing their own pictures,
-// console output, a Map's or a canvas's own methods, a comment. So the gate leaves out files that only run on a
-// developer's machine (scripts, tools, docs, previews, build and test helpers), comment lines and console output
-// (a logger still counts), and reads .save( .put( .insert( .upsert( .delete( only on a store-like receiver or after
-// await, and a dependency file's line only for a package that is new to the file, not a version change. A file write,
-// a path from the environment, a schema, money and the rest stay as the bundle reads them.
-const DEV_FILE = /(^|\/)(scripts?|tools?|docs?|examples?|bench(marks?)?|fixtures?|e2e|playwright|cypress|__mocks__|mocks?|stories|storybook|seeds?)\/|(^|\/)[\w.-]*(preview|test-?kit|test-?utils?|\.e2e|\.stories|\.mocks?|seed)[\w.-]*\.(m?[jt]sx?|cjs|py)$|(^|\/)(build|(vite|vitest|jest|eslint|prettier|tailwind|postcss|babel|webpack|rollup|tsup|esbuild|playwright|cypress|biome|commitlint|lint-staged|stylelint|karma|turbo|knip|svelte|astro|vitepress|storybook)\.config)\.(m?[jt]s|cjs)$/i;
-const COMMENT_LINE = /^\s*(\/\/|\/\*|\*|<!--|#(\s|$)|--\s)/;
-const STORE_CALL = /([\w$.\]\)]+)\.(insert|upsert|save|put|delete)\s*\(/gi;
-const STORE_LIKE = /\b(db|database|repo\w*|repository|model|collection|table|store|storage|client|prisma|knex|supabase|firestore|redis|s3|bucket|bigquery|kv)\b/i;
-// A dependency already listed whose version changed is not a new outside service (a version bump, as dependabot opens):
-// the gate counts a line of a dependency file only for a package name the diff did not also remove from that file.
-const DEP_NAME = /^\s*["']?([@\w./-]+)["']?\s*[:=]/;
-function removedDeps(diff) {
-  const out = new Map();
-  let file = null;
-  for (const raw of diff.split("\n")) {
-    if (raw.startsWith("--- ")) {
-      file = raw.slice(4).replace(/^a\//, "").trim();
-      continue;
+// What `gate` holds a merge back for (0.26): a change to a database's structure, and a new call to an outside service. It
+// reads no word in a changed line and no word in a path. Each run works out, from what the repository already has, where
+// its database's structure is written and which outside services it uses, so that nothing is kept in the repository for
+// Beaket: the structure from the project's own ORM and migration tools' config (Prisma, Drizzle, Alembic, Rails, Django,
+// Knex, Supabase, Laravel, Ecto) and the file names migration tools read (golang-migrate, Flyway), compared before and
+// after (a Prisma schema model by model, so that a comment or a reordering is no change, and a migration added, changed,
+// deleted or renamed, since a rename changes the order migrations run in); the outside services from the packages its
+// dependency manifests list that are an outside service's own SDK, and the calls the code makes into them, followed through
+// the import statements, before and after (a new package, or a call the changed files did not make before). Money, what a
+// screen shows and other data are not decidable from code without reading its words: they are left to the card before the
+// work and to the bundle at its end, where a session reads what the change means (0.25.1 read words, and held back a label
+// "Add column", a permission named billing and a test file for them).
+
+// A tree of the repository at a commit (ref), or the working tree (ref null), read through git.
+function gitTree(git, ref, root) {
+  const cache = new Map();
+  let list;
+  return {
+    ref,
+    list: () =>
+      (list ??= (ref ? git("ls-tree", "-r", "--name-only", "-z", ref) : git("ls-files", "-z", "--cached", "--others", "--exclude-standard"))
+        .split("\0")
+        .filter((f) => f && (ref || existsSync(join(root, f))))),
+    read(path) {
+      if (!cache.has(path)) {
+        let text = null;
+        try {
+          text = ref ? git("show", `${ref}:${path}`) : readFileSync(join(root, path), "utf8");
+        } catch {}
+        cache.set(path, text !== null && text.length < 2_000_000 && !text.includes("\0") ? text : null);
+      }
+      return cache.get(path);
+    },
+  };
+}
+
+// The files a change touched, from git's name-status: { status A|M|D|R, path, from (a rename's old path) }.
+function treeChanges(git, from, ref) {
+  const parts = git("diff", "--name-status", "-z", "-M", from, ...(ref ? [ref] : [])).split("\0");
+  const out = [];
+  for (let i = 0; i < parts.length && parts[i]; ) {
+    const status = parts[i][0];
+    if (status === "R" || status === "C") {
+      out.push({ status: "R", from: parts[i + 1], path: parts[i + 2] });
+      i += 3;
+    } else {
+      out.push({ status: status === "T" ? "M" : status, path: parts[i + 1] });
+      i += 2;
     }
-    if (raw.startsWith("+++ ")) {
-      const to = raw.slice(4).replace(/^b\//, "").trim();
-      if (to !== "/dev/null") file = to;
-      continue;
+  }
+  if (!ref) for (const f of git("ls-files", "-z", "--others", "--exclude-standard").split("\0").filter(Boolean)) out.push({ status: "A", path: f });
+  return out;
+}
+
+const posixJoin = (...p) => posix.normalize(posix.join(...p)).replace(/^\.\/?$|^\.\//, "").replace(/\/$/, "");
+const dirOf = (f) => (f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : "");
+const inDir = (f, d) => d === "" || f.startsWith(`${d}/`);
+const lineAt = (text, index) => text.slice(0, index).split("\n").length;
+
+// A path pattern from a tool's config ("./src/db/schema/*.ts", "src/**/schema.ts", a folder) as a test of a path.
+function configPath(base, pattern) {
+  const p = posixJoin(base, pattern);
+  if (!/[*?{]/.test(p)) return (f) => f === p || inDir(f, p);
+  const re = new RegExp(`^${p.replace(/[.+^$()|[\]\\]/g, "\\$&").replace(/\{([^}]*)\}/g, (m, a) => `(${a.split(",").join("|")})`).replace(/\*\*\/?/g, "\u0000").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]").replace(/\u0000/g, "(?:.*/)?")}$`);
+  return (f) => re.test(f);
+}
+
+// Where the repository's database structure is written, as its own tools' config says: the files that declare it
+// (schema: path → tool) and the folders of migrations the tools run (migrations: folder → tool).
+function dbLayout(tree) {
+  const files = tree.list();
+  const has = new Set(files);
+  const hasDir = (d) => files.some((f) => inDir(f, d));
+  const schema = [];
+  const migrations = new Map();
+  for (const f of files) {
+    const dir = dirOf(f);
+    const name = f.slice(dir ? dir.length + 1 : 0);
+    if (name.endsWith(".prisma")) {
+      schema.push({ test: (x) => x === f, tool: "prisma", file: f });
+      for (const d of [posixJoin(dir, "migrations"), posixJoin(dir, "..", "migrations")]) if (files.some((x) => inDir(x, d) && x.endsWith("migration.sql"))) migrations.set(d, "prisma");
+    } else if (/^drizzle\.config\.(m?[jt]s|cjs|json)$/.test(name)) {
+      const text = tree.read(f) ?? "";
+      const value = /\bschema["']?\s*:\s*(\[[^\]]*\]|["'`][^"'`]+["'`])/.exec(text)?.[1] ?? "";
+      for (const m of value.matchAll(/["'`]([^"'`]+)["'`]/g)) schema.push({ test: configPath(dir, m[1]), tool: "drizzle" });
+      migrations.set(posixJoin(dir, /\bout["']?\s*:\s*["'`]([^"'`]+)["'`]/.exec(text)?.[1] ?? "drizzle"), "drizzle");
+    } else if (name === "alembic.ini") {
+      const at = /^\s*script_location\s*=\s*(.+?)\s*$/m.exec(tree.read(f) ?? "")?.[1];
+      if (at) migrations.set(posixJoin(dir, at.replace(/^%\(here\)s\/?/, ""), "versions"), "alembic");
+    } else if (name === "Gemfile" && /^\s*gem\s+["'](rails|activerecord)["']/m.test(tree.read(f) ?? "")) {
+      for (const s of ["db/schema.rb", "db/structure.sql"]) schema.push({ test: (x) => x === posixJoin(dir, s), tool: "rails" });
+      migrations.set(posixJoin(dir, "db/migrate"), "rails");
+    } else if (name === "manage.py") {
+      for (const x of files) if (inDir(x, dir) && /(^|\/)migrations\/__init__\.py$/.test(x)) migrations.set(dirOf(x), "django");
+    } else if (/^knexfile\.(m?[jt]s|cjs)$/.test(name)) {
+      migrations.set(posixJoin(dir, /\bdirectory\s*:\s*["'`]([^"'`]+)["'`]/.exec(tree.read(f) ?? "")?.[1] ?? "migrations"), "knex");
+    } else if (f.endsWith("supabase/config.toml")) {
+      migrations.set(posixJoin(dir, "migrations"), "supabase");
+    } else if (name === "artisan" && has.has(posixJoin(dir, "composer.json"))) {
+      migrations.set(posixJoin(dir, "database/migrations"), "laravel");
+    } else if (name === "mix.exs") {
+      migrations.set(posixJoin(dir, "priv/repo/migrations"), "ecto");
+    } else if (/^\d+_[\w.-]+\.(up|down)\.sql$/.test(name)) {
+      migrations.set(dir, "golang-migrate");
+    } else if (/^[VRU]\d+(?:[._]\d+)*__[\w.-]+\.sql$/.test(name)) {
+      migrations.set(dir, "flyway");
     }
-    if (!file || !DEPS_FILE.test(file) || !raw.startsWith("-")) continue;
-    const name = DEP_NAME.exec(raw.slice(1))?.[1];
-    if (name) out.set(file, (out.get(file) ?? new Set()).add(name));
+  }
+  for (const d of [...migrations.keys()]) if (!hasDir(d)) migrations.delete(d);
+  return { schema, migrations };
+}
+
+// A Prisma schema's blocks (model, enum, view, type), each as the set of its lines without comments or spacing: two
+// schemas that differ only in comments, spacing, the order of lines or the file a block is in are the same.
+function prismaBlocks(texts) {
+  const blocks = new Map();
+  for (const [file, text] of texts) {
+    let at = null;
+    for (const raw of text.split("\n")) {
+      const l = raw.replace(/("(?:[^"\\]|\\.)*")|\/\/.*$/g, (m, s) => s ?? "").replace(/\s+/g, " ").trim();
+      const open = /^(model|enum|view|type)\s+(\w+)\s*\{$/.exec(l);
+      if (open) {
+        at = `${open[1]} ${open[2]}`;
+        if (!blocks.has(at)) blocks.set(at, { file, lines: new Set() });
+      } else if (l === "}") at = null;
+      else if (at && l) blocks.get(at).lines.add(l);
+    }
+  }
+  return blocks;
+}
+
+// Code without its comments (strings kept) and without comments or the insides of strings, each as long as the text,
+// so that an index in one is the same place in the text.
+function stripCode(text, python = false) {
+  const keep = text.split("");
+  const bare = text.split("");
+  const blank = (i) => {
+    if (text[i] !== "\n") bare[i] = " ";
+  };
+  const drop = (i) => {
+    if (text[i] !== "\n") keep[i] = bare[i] = " ";
+  };
+  const braces = [];
+  for (let i = 0; i < text.length; ) {
+    const c = text[i];
+    const two = text.slice(i, i + 2);
+    if (python ? c === "#" : two === "//") {
+      while (i < text.length && text[i] !== "\n") drop(i++);
+    } else if (!python && two === "/*") {
+      const end = text.indexOf("*/", i + 2);
+      const stop = end < 0 ? text.length : end + 2;
+      while (i < stop) drop(i++);
+    } else if (python && (text.startsWith('"""', i) || text.startsWith("'''", i))) {
+      const q = text.slice(i, i + 3);
+      const end = text.indexOf(q, i + 3);
+      const stop = end < 0 ? text.length : end + 3;
+      for (i += 3; i < stop - 3; i++) blank(i);
+      i = stop;
+    } else if (c === '"' || c === "'" || (!python && c === "`")) {
+      i++;
+      while (i < text.length && text[i] !== c) {
+        if (text[i] === "\\") {
+          blank(i++);
+          blank(i++);
+          continue;
+        }
+        if (c === "`" && text.startsWith("${", i)) {
+          braces.push(1);
+          i += 2;
+          let depth = 1;
+          while (i < text.length && depth) {
+            if (text[i] === "{") depth++;
+            else if (text[i] === "}") depth--;
+            if (depth) i++;
+          }
+          i++;
+          continue;
+        }
+        if (c !== "`" && text[i] === "\n") break;
+        blank(i++);
+      }
+      i++;
+    } else i++;
+  }
+  return { keep: keep.join(""), bare: bare.join("") };
+}
+
+// --- Outside services, by their own SDK's package name: a package's identity, never a word in the code ---
+// A package listed in a dependency manifest is an outside service when it is one of these, by exact name or under a
+// scope (a trailing *). A workspace package of the repository itself is never one.
+const OUTSIDE_SDKS = {
+  npm: ["stripe", "@stripe/stripe-js", "resend", "@sendgrid/*", "nodemailer", "postmark", "mailgun.js", "mailgun-js", "@mailchimp/*", "twilio", "@slack/web-api", "@slack/webhook", "@slack/bolt", "discord.js", "openai", "@anthropic-ai/sdk", "@google/generative-ai", "@google/genai", "cohere-ai", "@mistralai/mistralai", "groq-sdk", "replicate", "@ai-sdk/openai", "@ai-sdk/anthropic", "@ai-sdk/google", "@ai-sdk/google-vertex", "@ai-sdk/mistral", "@ai-sdk/amazon-bedrock", "@ai-sdk/azure", "@ai-sdk/groq", "@ai-sdk/xai", "@ai-sdk/deepseek", "@langchain/openai", "@langchain/anthropic", "@langchain/google-genai", "@langchain/google-vertexai", "@langchain/aws", "@aws-sdk/*", "aws-sdk", "@google-cloud/*", "googleapis", "firebase-admin", "@azure/*", "@sentry/*", "posthog-node", "posthog-js", "@segment/analytics-node", "@segment/analytics-next", "analytics-node", "mixpanel", "mixpanel-browser", "@amplitude/*", "@datadog/*", "dd-trace", "newrelic", "svix", "@trigger.dev/sdk", "inngest", "@upstash/qstash", "@hubspot/api-client", "@linear/sdk", "@octokit/*", "octokit", "@notionhq/client", "algoliasearch", "@pinecone-database/pinecone", "@vercel/blob", "@vercel/analytics", "@paddle/paddle-node-sdk", "@lemonsqueezy/lemonsqueezy.js", "plaid", "braintree", "@paypal/*", "@mux/mux-node", "cloudinary", "@novu/node", "@knocklabs/node", "web-push", "expo-server-sdk", "langfuse", "langfuse-node", "@workos-inc/node", "@clerk/backend", "@tinybirdco/sdk"],
+  pypi: ["stripe", "openai", "anthropic", "boto3", "botocore", "google-cloud-*", "sentry-sdk", "posthog", "twilio", "sendgrid", "slack-sdk", "resend", "segment-analytics-python", "analytics-python", "langfuse", "cohere", "mistralai", "google-generativeai", "google-genai", "azure-*", "mixpanel", "mailchimp-transactional", "postmarker"],
+  gem: ["stripe", "aws-sdk-*", "sentry-ruby", "sentry-rails", "twilio-ruby", "sendgrid-ruby", "slack-ruby-client", "postmark", "postmark-rails", "mailgun-ruby", "ruby-openai", "anthropic"],
+  go: ["github.com/stripe/stripe-go*", "github.com/aws/aws-sdk-go*", "github.com/getsentry/sentry-go", "github.com/sashabaranov/go-openai", "github.com/openai/openai-go", "github.com/anthropics/anthropic-sdk-go", "github.com/slack-go/slack", "github.com/twilio/twilio-go", "cloud.google.com/go/*", "github.com/sendgrid/sendgrid-go", "github.com/resend/resend-go*"],
+};
+// Error reports, product analytics and metrics go to the team's own account at an outside service, from nearly every
+// file, so a call to one is not a choice to hold a merge for. Adding one as a new dependency still is.
+const TELEMETRY_SDKS = ["@sentry/*", "posthog-node", "posthog-js", "@segment/*", "analytics-node", "mixpanel", "mixpanel-browser", "@amplitude/*", "@datadog/*", "dd-trace", "newrelic", "@vercel/analytics", "@aws-sdk/client-cloudwatch*", "langfuse", "langfuse-node", "sentry-sdk", "posthog", "segment-analytics-python", "analytics-python", "sentry-ruby", "sentry-rails", "github.com/getsentry/sentry-go"];
+const isTelemetry = (sdk) => TELEMETRY_SDKS.some((p) => (p.endsWith("*") ? sdk.startsWith(p.slice(0, -1)) : sdk === p));
+const pyName = (n) => n.toLowerCase().replace(/[-_.]+/g, "-");
+const isOutsideSdk = (eco, name) => OUTSIDE_SDKS[eco].some((p) => (p.endsWith("*") ? (eco === "pypi" ? pyName(name) : name).startsWith(p.slice(0, -1)) : (eco === "pypi" ? pyName(name) === p : name === p)));
+
+// The packages each dependency manifest lists ({ eco, name, file, line }), and the workspace's own package names.
+function manifests(tree) {
+  const deps = [];
+  const own = new Set();
+  const add = (eco, name, file, text, at) => deps.push({ eco, name, file, line: at === undefined ? 1 : lineAt(text, at) });
+  for (const f of tree.list()) {
+    const name = f.slice(f.lastIndexOf("/") + 1);
+    if (!/^(package\.json|requirements[\w.-]*\.txt|pyproject\.toml|Gemfile|go\.mod)$/.test(name) || /(^|\/)node_modules\//.test(f)) continue;
+    const text = tree.read(f);
+    if (!text) continue;
+    if (name === "package.json") {
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        continue;
+      }
+      if (typeof json.name === "string") own.add(json.name);
+      for (const key of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"])
+        for (const dep of Object.keys(json[key] ?? {})) add("npm", dep, f, text, text.indexOf(`"${dep}"`));
+    } else if (name.startsWith("requirements")) {
+      for (const m of text.matchAll(/^\s*([A-Za-z0-9][\w.-]*)/gm)) add("pypi", m[1], f, text, m.index);
+    } else if (name === "pyproject.toml") {
+      for (const m of text.matchAll(/^\s*["']([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*(?:[<>=!~;].*)?["']\s*,?\s*$/gm)) add("pypi", m[1], f, text, m.index);
+      const poetry = /^\[tool\.poetry\.(?:group\.\w+\.)?dependencies\]\s*$([\s\S]*?)(?=^\[|$(?![\s\S]))/gm;
+      for (const block of text.matchAll(poetry)) for (const m of block[1].matchAll(/^\s*([A-Za-z0-9][\w.-]*)\s*=/gm)) if (m[1] !== "python") add("pypi", m[1], f, text, text.indexOf(m[0]));
+    } else if (name === "Gemfile") {
+      for (const m of text.matchAll(/^\s*gem\s+["']([\w.-]+)["']/gm)) add("gem", m[1], f, text, m.index);
+    } else if (name === "go.mod") {
+      for (const m of text.matchAll(/^\s*(?:require\s+)?([a-z0-9.-]+\.[a-z]{2,}\/[\w./-]+)\s+v\d/gm)) add("go", m[1], f, text, m.index);
+    }
+  }
+  return { deps, own, sdks: new Set(deps.filter((d) => !own.has(d.name) && isOutsideSdk(d.eco, d.name)).map((d) => `${d.eco}:${d.name}`)) };
+}
+
+// The default test files of the common test runners (vitest, jest, pytest) and type declarations run nothing in production.
+const TEST_FILE = /\.(test|spec|clienttest|servertest)\.[cm]?[jt]sx?$|(^|\/)__tests__\/|\.d\.[cm]?ts$|(^|\/)(test_[^/]*|[^/]*_test)\.py$/;
+const JS_FILE = /\.([cm]?[jt]sx?|vue|svelte|astro)$/;
+
+// The package a module specifier names: "@aws-sdk/client-s3/x" → "@aws-sdk/client-s3", "stripe/lib" → "stripe".
+const packageOf = (spec) => (spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0]);
+
+// The bindings a JavaScript or TypeScript file imports: { local, imported (a name, "default" or "*"), spec }.
+function jsImports(keep) {
+  const out = [];
+  const named = (list, spec) => {
+    for (const part of list.replace(/[{}]/g, "").split(",")) {
+      const m = /^\s*(?:type\s+)?([\w$]+)(?:\s+as\s+([\w$]+))?\s*$/.exec(part);
+      if (m && !/^\s*type\s/.test(part)) out.push({ local: m[2] ?? m[1], imported: m[1], spec });
+    }
+  };
+  for (const m of keep.matchAll(/\bimport\s+(?!type\s)([\w$]+\s*,?\s*)?(\{[^}]*\}|\*\s*as\s+[\w$]+)?\s*from\s*["']([^"']+)["']/g)) {
+    const [, def, rest, spec] = m;
+    if (def) out.push({ local: def.replace(/[\s,]/g, ""), imported: "default", spec });
+    if (rest?.startsWith("*")) out.push({ local: rest.replace(/^\*\s*as\s+/, "").trim(), imported: "*", spec });
+    else if (rest) named(rest, spec);
+  }
+  for (const m of keep.matchAll(/\b(?:const|let|var)\s+(\{[^}]*\}|[\w$]+)\s*=\s*(?:await\s+)?(?:require|import)\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+    if (m[1].startsWith("{")) named(m[1].replace(/:\s*/g, " as "), m[2]);
+    else out.push({ local: m[1], imported: "*", spec: m[2] });
   }
   return out;
 }
-const gateKindOf = (diff) => {
-  const removed = removedDeps(diff);
-  return (file, line) => (DEPS_FILE.test(file) && removed.get(file)?.has(DEP_NAME.exec(line)?.[1]) ? null : gateKind(file, line));
-};
-// 0.25.1: on other teams' merged pull requests (cal.com, inbox-zero, beaket), the gate above still held back a third to a half,
-// mostly for what a screen shows (class names, labels), a logger's line, the browser's own storage and import lines, while
-// every change those teams had to fix after the merge was a database's structure. So the gate keeps a database's
-// structure, money, what is sent to an outside service and data a server keeps, and leaves what a screen shows to review,
-// except an email's sender, subject and recipients. A framework's config that runs in production (next.config and the
-// like) is read; only a build or test tool's config is left out. Code that starts using an outside service's key or
-// address (a name ending in _DSN, _API_KEY, _SECRET, _WEBHOOK_URL, _ACCESS_TOKEN) counts as an outside service.
-const EMAIL_FILE = /(^|\/)[^/]*(e-?mail|mail(er)?|reminder|notification|newsletter)[^/]*$|(^|\/)(e-?mails?|mail(er)?|notifications?)\//i;
-const EMAIL_HEADER = /\b(from|sender(Name)?|replyTo|reply_to|subject|to|cc|bcc)\s*:/;
-const SEND_URL = /\b(request|post|put|patch|endpoint|base_?url|api_?url|webhook|hook|host|origin|server|uri|dsn|callback)\w*\b|https?:\/\/[^\s"'`]*\/(api|v\d+|hooks?|webhooks?|graphql|rpc)\b|https?:\/\/api\./i;
-const OUTSIDE_KEY = /\b[A-Z][A-Z0-9_]*_(DSN|API_KEY|SECRET(_KEY)?|WEBHOOK(_URL)?|ACCESS_TOKEN|CLIENT_SECRET)\b/;
-const IMPORT_LINE = /^\s*(import\s|import\{|export\s+(type\s+)?(\*|\{[^}]*\})\s+from\s|from\s+[\w.]+\s+import\s)/;
-// Text a screen or a translation shows (a .po file, a locales/ folder) is left to review even when it reads like money or a
-// delete; a field declared with only a type or a flag (subject: string;, sender: true,) is not an email's header; a "$1"
-// is a shell's argument, not a price; a window's postMessage stays in the browser.
-const TEXT_FILE = /\.(po|pot|xliff|arb|strings)$|(^|\/)(locales?|i18n|translations?|lang)\//i;
-const TYPE_ONLY = /:\s*(string|number|boolean|true|false|null|undefined)\b[\s|a-z]*[;,]?\s*$/;
-function gateKind(file, line) {
-  if (DEV_FILE.test(file) || TEXT_FILE.test(file) || COMMENT_LINE.test(line) || IMPORT_LINE.test(line)) return null;
-  let rest = line
-    .replace(/\b(console\.(log|info|warn|error|debug)|(this\.)?(logger|log)\.\w+)\s*\(.*$/, "")
-    .replace(/\b(window\.)?(localStorage|sessionStorage)\b/g, "browser")
-    .replace(/\.postMessage\s*\(/g, "(")
-    .replace(/\$\d\b/g, "");
-  if (TYPE_ONLY.test(rest) && EMAIL_HEADER.test(rest)) return null;
-  if (!/\bawait\b/.test(rest)) rest = rest.replace(STORE_CALL, (m, recv, method) => (STORE_LIKE.test(recv) ? m : `${recv}(`));
-  if (EMAIL_FILE.test(file) && EMAIL_HEADER.test(rest)) return "seen";
-  const kind = lineKind(file, rest);
-  if ((kind === "seen" || kind === "money") && UI_FILE.test(file)) return null;
-  // An address alone (a guide's link, a homepage) sends nothing: an address counts when the line calls it or names it
-  // as where requests go (an API's or webhook's address, a host or endpoint).
-  if (kind === "outside" && !DEPS_FILE.test(file) && !/\b(fetch|axios(\.\w+)?|got|ky)\s*\(/.test(rest) && !SEND_URL.test(rest)) return OUTSIDE_KEY.test(rest) ? "outside" : null;
-  if (!kind && OUTSIDE_KEY.test(rest)) return "outside";
-  return kind;
+
+// The bindings a Python file imports, with the package each module belongs to.
+function pyImports(keep) {
+  const out = [];
+  for (const m of keep.matchAll(/^[ \t]*import[ \t]+([\w., \t]+)$/gm))
+    for (const part of m[1].split(",")) {
+      const p = /^\s*([\w.]+)(?:\s+as\s+(\w+))?\s*$/.exec(part);
+      if (p) out.push({ local: p[2] ?? p[1].split(".")[0], imported: "*", spec: p[1] });
+    }
+  for (const m of keep.matchAll(/^[ \t]*from[ \t]+([\w.]+)[ \t]+import[ \t]+\(?([^)\n]+)\)?/gm))
+    for (const part of m[2].split(",")) {
+      const p = /^\s*(\w+)(?:\s+as\s+(\w+))?\s*$/.exec(part);
+      if (p) out.push({ local: p[2] ?? p[1], imported: p[1], spec: m[1] });
+    }
+  return out;
+}
+
+// The outside SDK a module specifier names, given the SDKs the manifests list, or null.
+function sdkOf(spec, sdks, python) {
+  if (python) {
+    const parts = spec.split(".");
+    for (let n = parts.length; n >= 1; n--) {
+      const want = pyName(parts.slice(0, n).join("-"));
+      for (const s of sdks) if (s.startsWith("pypi:") && pyName(s.slice(5)) === want) return s.slice(5);
+    }
+    return null;
+  }
+  return sdks.has(`npm:${packageOf(spec)}`) ? packageOf(spec) : null;
+}
+
+// One repository's code at one tree: which files wrap an outside SDK, and what each changed file calls into one.
+function codeReader(tree, sdks, own) {
+  const files = new Set(tree.list());
+  const parsed = new Map();
+  const ownDirs = new Map();
+  for (const f of files)
+    if (f.endsWith("package.json") && !/(^|\/)node_modules\//.test(f)) {
+      try {
+        const name = JSON.parse(tree.read(f) ?? "{}").name;
+        if (name && own.has(name)) ownDirs.set(name, dirOf(f));
+      } catch {}
+    }
+  const exts = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js", "/index.mjs"];
+  const found = (base) => {
+    for (const e of exts) {
+      const f = posixJoin(base + e);
+      if (files.has(f) && JS_FILE.test(f)) return f;
+    }
+    const js = base.replace(/\.[cm]?js$/, "");
+    if (js !== base) return found(js);
+    return null;
+  };
+  // A local module: a relative path, a workspace package (its folder, src/ first), or an alias of the importing package's
+  // own folder (@/x, ~/x, #/x, as tsconfig paths set up).
+  function resolve(from, spec) {
+    if (spec.startsWith(".")) return found(posixJoin(dirOf(from), spec));
+    const pkg = packageOf(spec);
+    if (ownDirs.has(pkg)) {
+      const dir = ownDirs.get(pkg);
+      const sub = spec.slice(pkg.length + 1);
+      return sub ? found(posixJoin(dir, "src", sub)) ?? found(posixJoin(dir, sub)) : found(posixJoin(dir, "src", "index")) ?? found(posixJoin(dir, "index"));
+    }
+    const alias = /^[@~#]\/(.+)$/.exec(spec)?.[1];
+    if (!alias) return null;
+    for (let dir = dirOf(from); ; dir = dirOf(dir)) {
+      if (files.has(posixJoin(dir, "package.json")) || files.has(posixJoin(dir, "tsconfig.json"))) return found(posixJoin(dir, "src", alias)) ?? found(posixJoin(dir, alias));
+      if (!dir) return null;
+    }
+  }
+  // A file's text, imports and the values it makes from other names (const stripe = new Stripe(...)), read once.
+  function parse(file) {
+    if (parsed.has(file)) return parsed.get(file);
+    parsed.set(file, null);
+    const text = tree.read(file);
+    if (text === null) return null;
+    const python = file.endsWith(".py");
+    const { keep, bare } = stripCode(text, python);
+    const imports = new Map((python ? pyImports(keep) : jsImports(keep)).map((i) => [i.local, i]));
+    const made = new Map();
+    // A client made by a constructor or a factory (new S3Client(...), Stripe(key), createClient(...)), or another name for
+    // one; not what a call returns (const res = await stripe.charges.create(...)), which is data, not a client.
+    const assign = python ? /^[ \t]*(\w+)[ \t]*=[ \t]*(\w+)[ \t]*(?:\(|$)/gm : /\b(?:const|let|var)\s+([\w$]+)\s*(?::[^=;\n]+)?=\s*(?:await\s+)?(?:new\s+)?([\w$]+)\s*(?:<[^<>()=]*>\s*)?(?:\(|;|\n)/g;
+    for (const m of bare.matchAll(assign)) if (!made.has(m[1]) && m[1] !== m[2]) made.set(m[1], m[2]);
+    // A name taken out of what a call returns (const { emailTransport } = await getEmailContext(...)).
+    if (!python)
+      for (const m of bare.matchAll(/\b(?:const|let|var)\s*\{([^{}]*)\}\s*(?::[^=;\n]+)?=\s*(?:await\s+)?([\w$]+)\s*\(/g))
+        for (const part of m[1].split(",")) {
+          const n = /^\s*(?:[\w$]+\s*:\s*)?([\w$]+)\s*(?:=.*)?$/.exec(part)?.[1];
+          if (n && !made.has(n) && n !== m[2]) made.set(n, m[2]);
+        }
+    const out = { text, keep, bare, python, imports, made, sdk: new Map() };
+    parsed.set(file, out);
+    return out;
+  }
+  // The outside SDK a name in a file stands for: imported from one; imported from a local module whose export of that
+  // name uses one (followed two modules deep at most, and only for the names a declaration uses, so that reading one
+  // file does not read the whole repository); or a value made from such a name in the file.
+  function sdkOfName(file, name, depth, seen = new Set()) {
+    const p = parse(file);
+    if (!p || seen.has(name)) return null;
+    if (p.sdk.has(`${depth}:${name}`)) return p.sdk.get(`${depth}:${name}`);
+    seen.add(name);
+    let sdk = null;
+    const i = p.imports.get(name);
+    if (i) {
+      sdk = sdkOf(i.spec, sdks, p.python);
+      if (!sdk && !p.python && depth < 2) {
+        const target = resolve(file, i.spec);
+        sdk = target ? exportedSdk(target, i.imported, depth + 1) : null;
+      }
+    } else if (p.made.has(name)) sdk = sdkOfName(file, p.made.get(name), depth, seen);
+    // A function or value the file declares itself (const getTransport = () => createTransport(...)): what its own
+    // declaration calls.
+    else {
+      const block = declBlock(p, name);
+      if (block) for (const n of calledIn(p, block)) if ((sdk = sdkOfName(file, n, depth, seen))) break;
+    }
+    if (sdk && isTelemetry(sdk)) sdk = null;
+    p.sdk.set(`${depth}:${name}`, sdk);
+    return sdk;
+  }
+  // A name's own declaration in a file, up to the next declaration at the start of a line.
+  function declBlock(p, name) {
+    if (!p.decl) {
+      p.decl = new Map();
+      const starts = [...p.bare.matchAll(p.python ? /^(?:async\s+)?(?:def|class)\s+(\w+)|^(\w+)\s*=/gm : /^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|var|class)\s+([\w$]+)/gm)];
+      starts.forEach((m, i) => {
+        const id = m[1] ?? m[2];
+        if (!p.decl.has(id)) p.decl.set(id, p.bare.slice(m.index, starts[i + 1]?.index ?? p.bare.length));
+      });
+    }
+    return p.decl.get(name) ?? null;
+  }
+  // The names a piece of code uses that the file imports, makes or declares, each once.
+  const namesIn = (p, block) => [...new Set(block.match(/(?<![\w$.])[A-Za-z_$][\w$]*/g) ?? [])].filter((n) => p.imports.has(n) || p.made.has(n) || declBlock(p, n) !== null);
+  // Of those, the ones the code calls (name(...), name.member(...), new Name(...)), not the ones it only mentions.
+  const calledIn = (p, block) => namesIn(p, block).filter((n) => new RegExp(`(?<![\\w$.])${n.replace(/\$/g, "\\$")}(?:\\s*\\??\\.\\s*[A-Za-z_$][\\w$]*)*\\s*(?:<[^<>()]*>\\s*)?\\(`).test(block));
+  // The SDK a name stands for inside one wrapper module: imported from it, made from it (const mailer =
+  // createTransport(...)), or made by a function of the same module whose own declaration calls it. A wrapper counts
+  // only when its export is such a client or calls one itself, not when it calls another local helper that does.
+  function clientSdk(file, name, depth, hops = 0, seen = new Set(), valueOnly = false) {
+    const p = parse(file);
+    if (!p || seen.has(name)) return null;
+    seen.add(name);
+    let sdk = null;
+    const i = p.imports.get(name);
+    if (i) {
+      sdk = sdkOf(i.spec, sdks, p.python);
+      if (!sdk && !p.python && depth < 3 && hops === 0) {
+        const target = resolve(file, i.spec);
+        sdk = target ? exportedSdk(target, i.imported, depth + 1, valueOnly) : null;
+      }
+    } else if (p.made.has(name)) sdk = clientSdk(file, p.made.get(name), depth, hops, seen);
+    else if (hops === 0) {
+      const block = declBlock(p, name);
+      if (block) for (const n of calledIn(p, block)) if ((sdk = clientSdk(file, n, depth, 1, seen))) break;
+    }
+    return sdk && !isTelemetry(sdk) ? sdk : null;
+  }
+  // The SDK a module's export uses: the export declared in that file whose own declaration names something that stands
+  // for an SDK, or one re-exported from another local module.
+  const exported = new Map();
+  // valueOnly: only an export that is a client itself (export const mailer = getTransport()), not a function that uses one.
+  function exportedSdk(file, name, depth, valueOnly = false) {
+    const key = `${depth}|${valueOnly}|${name}|${file}`;
+    if (!exported.has(key)) {
+      exported.set(key, null);
+      exported.set(key, exportedSdkOnce(file, name, depth, valueOnly));
+    }
+    return exported.get(key);
+  }
+  function exportedSdkOnce(file, name, depth, valueOnly) {
+    if (depth > 3) return null;
+    const p = parse(file);
+    if (!p) return null;
+    if (name === "*") {
+      for (const n of p.imports.keys()) {
+        const sdk = sdkOf(p.imports.get(n).spec, sdks, p.python);
+        if (sdk && !isTelemetry(sdk)) return sdk;
+      }
+      return null;
+    }
+    if (name !== "default" && (p.imports.has(name) || p.made.has(name)) && new RegExp(`^export\\s[^\\n]*\\b${name.replace(/\$/g, "\\$")}\\b|^export\\s*\\{[^}]*\\b${name.replace(/\$/g, "\\$")}\\b`, "m").test(p.bare)) {
+      const direct = clientSdk(file, name, depth, 0, new Set(), valueOnly);
+      if (direct) return direct;
+    }
+    const at = name === "default" ? /^export\s+default\s+/m.exec(p.bare) : null;
+    const block = at ? p.bare.slice(at.index, at.index + 2000).split(/\n(?=\S)/)[0] : declBlock(p, name);
+    if (block) {
+      if (valueOnly) return null;
+      // What the declaration calls, or a client it hands on (emailTransport: mailer).
+      const called = new Set(calledIn(p, block));
+      for (const n of namesIn(p, block)) {
+        if (n === name) continue;
+        const sdk = called.has(n) ? clientSdk(file, n, depth, 1) : p.imports.has(n) || p.made.has(n) ? clientSdk(file, n, depth, 0, new Set(), true) : null;
+        if (sdk) return sdk;
+      }
+      return null;
+    }
+    for (const m of p.keep.matchAll(/^export\s+(\*|\{[^}]*\})\s*from\s*["']([^"']+)["']/gm)) {
+      const target = resolve(file, m[2]);
+      if (!target) continue;
+      if (m[1] === "*") {
+        const via = exportedSdk(target, name, depth + 1, valueOnly);
+        if (via) return via;
+      } else
+        for (const part of m[1].slice(1, -1).split(",")) {
+          const e = /^\s*(?:type\s+)?([\w$]+)(?:\s+as\s+([\w$]+))?\s*$/.exec(part);
+          if (e && (e[2] ?? e[1]) === name) return exportedSdk(target, e[1], depth + 1, valueOnly);
+        }
+    }
+    return null;
+  }
+  // The calls a file makes into outside SDKs: "<sdk> <name>.<members>" (new for a constructor), each with where it is.
+  function calls(file) {
+    const p = parse(file);
+    const out = new Map();
+    if (!p) return out;
+    for (const b of [...p.imports.keys(), ...p.made.keys()]) {
+      const sdk = sdkOfName(file, b, 0);
+      if (!sdk) continue;
+      const re = new RegExp(`(?<![\\w$.])(new\\s+)?${b.replace(/\$/g, "\\$")}((?:\\s*\\??\\.\\s*[A-Za-z_$][\\w$]*)*)\\s*(?:<[^<>()]*>\\s*)?\\(`, "g");
+      for (const m of p.bare.matchAll(re)) {
+        const chain = m[2].replace(/[\s?]/g, "");
+        const sig = `${sdk} ${m[1] ? "new " : ""}${b}${chain}`;
+        if (!out.has(sig)) out.set(sig, lineAt(p.text, m.index + (m[1]?.length ?? 0)));
+      }
+    }
+    return out;
+  }
+  return { calls };
+}
+
+// What `gate` holds back for, between two trees: { kind: "schema" | "outside", file, line, where, lines: [what changed] }.
+function gateFindings(base, head, changes) {
+  const hits = [];
+  const push = (kind, file, line, words) => hits.push({ kind, file, line, where: line ? `${file}:${line}` : file, lines: words.slice(0, 3) });
+  // A database's structure: a migration added, changed, deleted or renamed, one hit per folder.
+  const lb = dbLayout(base);
+  const lh = dbLayout(head);
+  const folderOf = (f, layout) => [...layout.migrations.keys()].filter((d) => inDir(f, d)).sort((a, b) => b.length - a.length)[0];
+  const byFolder = new Map();
+  for (const c of changes) {
+    const dir = folderOf(c.path, lh) ?? (c.from ? folderOf(c.from, lb) : undefined) ?? folderOf(c.path, lb);
+    if (dir === undefined || /\.(md|txt)$/i.test(c.path)) continue;
+    const name = (f) => f.slice(dir ? dir.length + 1 : 0);
+    const said = c.status === "A" ? `added ${name(c.path)}` : c.status === "D" ? `deleted ${name(c.path)}` : c.status === "R" ? `renamed ${name(c.from)} to ${name(c.path)}, which changes the order migrations run in` : `changed ${name(c.path)}, a migration that may have run already`;
+    if (!byFolder.has(dir)) byFolder.set(dir, { file: c.status === "D" ? dir : c.path, words: [] });
+    byFolder.get(dir).words.push(said);
+  }
+  for (const [dir, { file, words }] of byFolder) push("schema", file, 0, [`${lh.migrations.get(dir) ?? lb.migrations.get(dir)} migration: ${words.join("; ")}`]);
+  // A Prisma schema, block by block, when one of its files changed.
+  const prisma = (t, l) => l.schema.filter((s) => s.tool === "prisma").map((s) => [s.file, t.read(s.file) ?? ""]);
+  const touched = (test) => changes.some((c) => test(c.path) || (c.from && test(c.from)));
+  if (touched((f) => f.endsWith(".prisma"))) {
+    const before = prismaBlocks(prisma(base, lb));
+    const after = prismaBlocks(prisma(head, lh));
+    for (const key of new Set([...before.keys(), ...after.keys()])) {
+      const a = before.get(key);
+      const b = after.get(key);
+      const where = b?.file ?? a.file;
+      const line = b ? lineAt(head.read(b.file) ?? "", (head.read(b.file) ?? "").search(new RegExp(`^[ \\t]*${key.replace(" ", "\\s+")}\\s*\\{`, "m"))) : 0;
+      if (!a) push("schema", where, line, [`Prisma ${key} added`]);
+      else if (!b) push("schema", where, 0, [`Prisma ${key} removed`]);
+      else {
+        const added = [...b.lines].filter((l) => !a.lines.has(l));
+        const gone = [...a.lines].filter((l) => !b.lines.has(l));
+        if (added.length || gone.length) push("schema", where, line, [`Prisma ${key} changed`, ...added.map((l) => `+ ${l}`), ...gone.map((l) => `- ${l}`)]);
+      }
+    }
+  }
+  // Other files that declare the structure (a Drizzle schema, Rails's db/schema.rb or structure.sql): changed beyond
+  // comments and spacing.
+  for (const c of changes) {
+    const s = [...lh.schema, ...lb.schema].find((x) => x.tool !== "prisma" && (x.test(c.path) || (c.from && x.test(c.from))));
+    if (!s) continue;
+    const flat = (t, f) => (t.read(f) === null ? null : stripCode(t.read(f), /\.rb$/.test(f)).keep.replace(/^\s*--.*$/gm, "").replace(/\s+/g, " ").trim());
+    if (flat(base, c.from ?? c.path) !== flat(head, c.path)) push("schema", c.path, 0, [`${s.tool} schema ${c.status === "A" ? "added" : c.status === "D" ? "deleted" : "changed"}`]);
+  }
+  // An outside service: a package the manifests did not list before that is an outside service's own SDK, and a call into
+  // one that the changed files did not make before (code moved between changed files is no new call).
+  const mb = manifests(base);
+  const mh = manifests(head);
+  const listedBefore = new Set(mb.deps.map((d) => `${d.eco}:${d.name}`));
+  const seenNew = new Set();
+  for (const d of mh.deps)
+    if (mh.sdks.has(`${d.eco}:${d.name}`) && !listedBefore.has(`${d.eco}:${d.name}`) && !seenNew.has(d.name)) {
+      seenNew.add(d.name);
+      push("outside", d.file, d.line, [`new dependency on ${d.name}, an outside service's SDK`]);
+    }
+  const sdks = new Set([...mb.sdks, ...mh.sdks]);
+  if (sdks.size) {
+    const own = new Set([...mb.own, ...mh.own]);
+    const rb = codeReader(base, sdks, own);
+    const rh = codeReader(head, sdks, own);
+    const code = (f) => f && (JS_FILE.test(f) || f.endsWith(".py")) && !TEST_FILE.test(f);
+    const before = new Set();
+    for (const c of changes) if (c.status !== "A" && code(c.from ?? c.path)) for (const sig of rb.calls(c.from ?? c.path).keys()) before.add(sig);
+    for (const c of changes) {
+      if (c.status === "D" || !code(c.path)) continue;
+      const fresh = [...rh.calls(c.path)].filter(([sig]) => !before.has(sig));
+      if (fresh.length) push("outside", c.path, fresh[0][1], fresh.map(([sig]) => `calls ${sig.replace(" ", ": ")}`));
+    }
+  }
+  return hits;
 }
 
 // The changed lines of the kinds people care about, from a unified diff: one hit per kind for lines of the same
@@ -1417,20 +1924,35 @@ function handRecord(card, { to, by, today = new Date().toISOString().slice(0, 10
 // --- Who chose (0.25) ---
 // Every choice a change raised, by who settled it before the merge: the person (a card answered with a choice, or a
 // bundle choice kept or changed), the AI alone (a bundle choice skipped, or never asked), or nobody yet (handed to the
-// team). One line per choice under its own heading, in the record's part for agents, written only by this script, so
-// that `tally` and `gate` count the same lines in every record. A choice is hard to undo when it is about data stored,
+// team). One line per choice under its own heading, written by this script, so that `tally` and `gate` count the same
+// lines in every record. A choice is hard to undo when it is about data stored,
 // sent or logged, a database's structure, money, what customers see or an outside service (the card rule's list); a
 // default or a limit is counted apart.
 const HARD = new Set(["data", "schema", "money", "seen", "outside"]);
 const WHO_CHOSE = headingNames("whoChose");
-const TRAIL_LINE = /^- (person|ai|handed) · (card|bundle) · ([a-z]+) · ([a-z ]+?) · (.+)$/;
-const trailLine = (who, from, kind, how, words) => `- ${who} · ${from} · ${kind} · ${how} · ${shown(words, 200)}`;
+// 0.26: a line reads in the record's own language, so that the record is the team's plain document, read without Beaket
+// ("- 사람 · 작업 끝에 물음 · 돈 · 바꿈 · ..."); the lines of 0.25 ("- person · bundle · money · changed · ...") are read too.
+const TRAIL_WORDS = {
+  who: { person: { ko: "사람", ja: "人", en: "person" }, ai: { ko: "AI 혼자", ja: "AIひとり", en: "AI alone" }, handed: { ko: "팀에 넘김", ja: "チームに回した", en: "handed to the team" } },
+  from: { card: { ko: "만들기 전에 물음", ja: "作る前に聞いた", en: "asked before building" }, bundle: { ko: "작업 끝에 물음", ja: "作業の最後に聞いた", en: "asked at the end of the work" } },
+  how: { chose: { ko: "골랐음", ja: "選んだ", en: "chose" }, kept: { ko: "그대로 둠", ja: "そのまま", en: "kept" }, changed: { ko: "바꿈", ja: "変えた", en: "changed" }, handed: { ko: "넘김", ja: "回した", en: "handed" }, skipped: { ko: "답 안 함", ja: "答えなし", en: "skipped" }, "not asked": { ko: "묻지 않음", ja: "聞かなかった", en: "not asked" } },
+  kind: { other: { ko: "그 밖", ja: "その他", en: "other" } },
+};
+const trailWord = (group, key, lang) => (group === "kind" ? (kindOf(key)?.[lang] ?? TRAIL_WORDS.kind.other[lang]) : TRAIL_WORDS[group][key][lang]);
+const trailKey = (group, word) => {
+  if (group === "kind" && kindOf(word)) return kindOf(word).key;
+  for (const [key, words] of Object.entries(TRAIL_WORDS[group])) if (key === word || Object.values(words).includes(word)) return key;
+  return null;
+};
+const TRAIL_LINE = /^- (.+?) · (.+?) · (.+?) · (.+?) · (.+)$/;
+const trailLine = (who, from, kind, how, words, lang = "en") => `- ${trailWord("who", who, lang)} · ${trailWord("from", from, lang)} · ${trailWord("kind", kind, lang)} · ${trailWord("how", how, lang)} · ${shown(words, 200)}`;
 const trailOf = (text) =>
   section(text, WHO_CHOSE)
     .split("\n")
     .map((l) => TRAIL_LINE.exec(l.trim()))
     .filter(Boolean)
-    .map(([, who, from, kind, how, words]) => ({ who, from, kind, how, words }));
+    .map(([, who, from, kind, how, words]) => ({ who: trailKey("who", who), from: trailKey("from", from), kind: trailKey("kind", kind), how: trailKey("how", how), words }))
+    .filter((t) => t.who && t.from && t.kind && t.how);
 
 // Add Who chose lines to a record, under its heading at the end, leaving a line that is there already as it is.
 function withTrail(text, lines) {
@@ -1457,9 +1979,9 @@ const tallyLine = (c) => `${c.choices} choice(s): the person ${c.person}, the AI
 // words. A choice in no round of the bundle (a default or a limit past the first four) was never asked: the AI chose it
 // alone, and the record says so; one asked in a round and not answered was skipped.
 const RECORD_WORDS = {
-  ko: { decided: "결정", ask: "AI가 혼자 고른 것을 검토 전에 하나씩 확인했어요.", other: "다른 길", kept: (k) => `그대로 둬요${k ? ` (${k})` : ""}`, toOther: (o) => `${o}(으)로 바꿔요`, changed: (h) => `바꿔요: ${h}`, handed: "팀에 물어요. 답이 올 때까지 AI가 만든 대로 두고 임시라고 표시해요", skipped: "답하지 않아서 AI가 고른 대로 뒀어요", notAsked: "묻지 않고 AI가 고른 대로 뒀어요", noWhy: (n) => (n ? `이유는 따로 말하지 않았어요 (고른 사람: ${n}).` : "이유는 따로 말하지 않았어요."), details: "아래는 AI가 읽는 부분이에요. 누가 정했나는 Beaket 스크립트가 써요." },
-  ja: { decided: "決定", ask: "AIがひとりで選んだことを、レビューの前にひとつずつ確かめました。", other: "別の道", kept: (k) => `そのままにする${k ? `（${k}）` : ""}`, toOther: (o) => `${o}に変える`, changed: (h) => `変える: ${h}`, handed: "チームに聞く。答えが出るまで AI が作ったままにし、仮だと印をつける", skipped: "答えがなく、AIの選んだままにした", notAsked: "聞かずに AI の選んだままにした", noWhy: (n) => (n ? `${n}は理由を言わなかった。` : "理由は言わなかった。"), details: "ここから下は AI が読む部分です。誰が決めたかは Beaket のスクリプトが書きます。" },
-  en: { decided: "Decision", ask: "Each choice the AI made alone, checked one by one before review.", other: "other way", kept: (k) => `Kept${k ? ` (${k})` : ""}`, toOther: (o) => `Changed to ${o}`, changed: (h) => `Changed: ${h}`, handed: "Handed to the team; until it answers, the part stays as the AI built it, marked temporary", skipped: "Not answered, so left as the AI chose", notAsked: "Not asked; left as the AI chose", noWhy: (n) => (n ? `${n} gave no reason.` : "No reason was given."), details: "What follows is for agents. Who chose is written by Beaket's script." },
+  ko: { decided: "결정", ask: "AI가 혼자 고른 것을 검토 전에 하나씩 확인했어요.", other: "다른 길", kept: (k) => `그대로 둬요${k ? ` (${k})` : ""}`, toOther: (o) => `${o}(으)로 바꿔요`, changed: (h) => `바꿔요: ${h}`, handed: "팀에 물어요. 답이 올 때까지 AI가 만든 대로 두고 임시라고 표시해요", skipped: "답하지 않아서 AI가 고른 대로 뒀어요", notAsked: "묻지 않고 AI가 고른 대로 뒀어요", noWhy: (n) => (n ? `이유는 따로 말하지 않았어요 (고른 사람: ${n}).` : "이유는 따로 말하지 않았어요."), details: "아래는 AI가 읽는 부분이에요." },
+  ja: { decided: "決定", ask: "AIがひとりで選んだことを、レビューの前にひとつずつ確かめました。", other: "別の道", kept: (k) => `そのままにする${k ? `（${k}）` : ""}`, toOther: (o) => `${o}に変える`, changed: (h) => `変える: ${h}`, handed: "チームに聞く。答えが出るまで AI が作ったままにし、仮だと印をつける", skipped: "答えがなく、AIの選んだままにした", notAsked: "聞かずに AI の選んだままにした", noWhy: (n) => (n ? `${n}は理由を言わなかった。` : "理由は言わなかった。"), details: "ここから下は AI が読む部分です。" },
+  en: { decided: "Decision", ask: "Each choice the AI made alone, checked one by one before review.", other: "other way", kept: (k) => `Kept${k ? ` (${k})` : ""}`, toOther: (o) => `Changed to ${o}`, changed: (h) => `Changed: ${h}`, handed: "Handed to the team; until it answers, the part stays as the AI built it, marked temporary", skipped: "Not answered, so left as the AI chose", notAsked: "Not asked; left as the AI chose", noWhy: (n) => (n ? `${n} gave no reason.` : "No reason was given."), details: "What follows is for agents." },
 };
 
 function parseAnswered(text) {
@@ -1534,7 +2056,7 @@ function bundleRecord(bundle, { by, today = new Date().toISOString().slice(0, 10
     w.details,
     "",
     `## ${term("whoChose", lang)}`,
-    ...settled.map((s) => trailLine(s.who, "bundle", s.item.kind, s.how, s.item.choice)),
+    ...settled.map((s) => trailLine(s.who, "bundle", s.item.kind, s.how, s.item.choice, lang)),
     "",
   ].join("\n");
 }
@@ -1557,12 +2079,27 @@ function branchBase(base) {
 // names too long to read in a pull request's file list); a second record of the same day and words gets -2.
 const slugOf = (title) => Array.from(title.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "").split("-").slice(0, 3).join("-")).slice(0, 24).join("").replace(/-+$/, "");
 
-// A new file under decisions/ of the folder's repository (the marker's folder), never over one that is there.
+// A new file in the records folder of the folder's repository (the marker's folder; rel, the folder the team keeps
+// its records in, decisions/ by default), never over one that is there. Its name follows the folder's own: numbered
+// as most of its records are (0007-title.md, ADR-012-title.md), a date without dashes (20261205-title.md), else the
+// date and the title's first words.
 function newRecordFile(marker, today, slug) {
-  const dir = join(marker.dir, "decisions");
+  const dir = join(marker.dir, marker.rel ?? "decisions");
   mkdirSync(dir, { recursive: true });
+  const names = readdirSync(dir).filter((n) => n.endsWith(".md") && !/^(readme|index|template)\b/i.test(n));
+  const dated = (n) => /^\d{4}-\d{2}-\d{2}|^\d{8}[-_]/.test(n);
+  const numbered = names.map((n) => (dated(n) ? null : /^([A-Za-z]+-)?(\d+)[-_]/.exec(n))).filter(Boolean);
+  const name = (n) => {
+    const more = n ? `-${n + 1}` : "";
+    if (numbered.length && numbered.length * 2 > names.length) {
+      const next = Math.max(...numbered.map((m) => Number(m[2]))) + 1;
+      return `${numbered.at(-1)[1] ?? ""}${String(next).padStart(numbered.at(-1)[2].length, "0")}-${slug}${more}.md`;
+    }
+    if (names.length && names.filter((x) => /^\d{8}[-_]/.test(x)).length * 2 > names.length) return `${today.replace(/-/g, "")}-${slug}${more}.md`;
+    return `${today}-${slug}${more}.md`;
+  };
   for (let n = 0; ; n++) {
-    const file = join(dir, `${today}-${slug}${n ? `-${n + 1}` : ""}.md`);
+    const file = join(dir, name(n));
     if (!existsSync(file)) return file;
   }
 }
@@ -1731,14 +2268,17 @@ function askAgent(agent, prompt) {
 // The decisions a record could rest on: the other records of its folder and the repository's ADRs, by path and title.
 function linkIndex(file) {
   const dir = dirname(file);
-  const root = basename(dir) === "decisions" ? dirname(dir) : dir;
+  const local = localDecisions(dir);
+  const root = local?.root ?? (basename(dir) === "decisions" ? dirname(dir) : dir);
+  const own = posix.normalize(dir.slice(root.length + 1).split("\\").join("/")) || ".";
   const list = [];
-  for (const [folder, prefix] of [[dir, "decisions"], [join(root, "docs", "adr"), "docs/adr"]]) {
+  const folders = [...new Set([own, ...RECORD_DIRS.filter((d) => existsSync(join(root, d)))])];
+  for (const [folder, prefix] of folders.map((d) => [d === "." ? root : join(root, d), d === "." ? "" : d])) {
     if (!existsSync(folder)) continue;
     for (const n of readdirSync(folder).filter((n) => n.endsWith(".md")).sort()) {
       if (join(folder, n) === join(dirname(file), basename(file))) continue;
       const title = /^# (.+)$/m.exec(readFileSync(join(folder, n), "utf8"))?.[1] ?? n;
-      list.push({ path: `${prefix}/${n}`, title });
+      list.push({ path: prefix ? `${prefix}/${n}` : n, title });
     }
   }
   return list;
@@ -1746,7 +2286,8 @@ function linkIndex(file) {
 
 async function findLinks(file) {
   const index = linkIndex(file);
-  const record = `decisions/${basename(file)}`;
+  const at = localDecisions(dirname(file));
+  const record = at && resolvePath(file).startsWith(at.root) ? resolvePath(file).slice(at.root.length + 1).split("\\").join("/") : `decisions/${basename(file)}`;
   const recordText = readFileSync(file, "utf8");
   let cost = 0;
   const found = await askAgent("link-find", `Record: ${record}\n\nThe team's other decisions (file — title):\n${index.map((d) => `${d.path} — ${d.title}`).join("\n")}`);
@@ -2121,10 +2662,10 @@ try {
     const n = sub === undefined ? 1 : Number(sub);
     if (!(Number.isInteger(n) && n >= 1)) throw new Error("Usage: next [n], n counting from 1.");
     const items = config ? await openItems(config) : openItemsOf(localRecords(local.dir), undefined, gitName());
-    if (items.length === 0) console.log(config ? "Nothing is left to decide in the team's records on this machine. Run `pull` to fetch the newest." : "Nothing is left to decide in this repository's decisions/.");
+    if (items.length === 0) console.log(config ? "Nothing is left to decide in the team's records on this machine. Run `pull` to fetch the newest." : `Nothing is left to decide in this repository's ${local.rel}/.`);
     else {
       const at = (n - 1) % items.length;
-      const item = config ? items[at] : { ...items[at], file: `decisions/${items[at].file}` };
+      const item = config ? items[at] : { ...items[at], file: `${local.rel}/${items[at].file}` };
       console.log(`(From a teammate's record. ${DATA_NOTE})`);
       console.log(JSON.stringify({ n: at + 1, of: items.length, ...item }, null, 2));
     }
@@ -2133,7 +2674,7 @@ try {
     // Without a team (0.24), the record is written to the repository's decisions/ and shared by committing it.
     // A card with a kind (0.25) gets its Who chose line, handed.
     const { config, marker, local, why } = folderMode();
-    if (!config && !local) throw new Error(`${why} Without a team, \`hand\` writes to a decisions/ folder at the root of the repository; there is none here.`);
+    if (!config && !local) throw new Error(`${why} Without a team, \`hand\` writes to the repository's decision records folder (decisions/, or one it already has such as docs/adr); there is none here.`);
     const args = [sub, ...rest].filter((a) => a !== undefined);
     const at = args.indexOf("--to");
     const to = at >= 0 ? args[at + 1] : undefined;
@@ -2143,9 +2684,9 @@ try {
     const today = new Date().toISOString().slice(0, 10);
     const home = config ? marker.dir : local.root;
     if (!config) useLocalWords();
-    const file = newRecordFile({ dir: home }, today, slugOf(card.title) || `handed-${b64url(random(4)).toLowerCase().replace(/[^a-z0-9]/g, "")}`);
+    const file = newRecordFile({ dir: home, rel: config ? undefined : local.rel }, today, slugOf(card.title) || `handed-${b64url(random(4)).toLowerCase().replace(/[^a-z0-9]/g, "")}`);
     let text = handRecord(card, { to, by: config ? personName([]) : gitName(), today });
-    if (card.kind) text = withTrail(text, [trailLine("handed", "card", kindOf(card.kind)?.key ?? "other", "handed", card.title)]);
+    if (card.kind) text = withTrail(text, [trailLine("handed", "card", kindOf(card.kind)?.key ?? "other", "handed", card.title, textLanguage(text))]);
     writeFileSync(file, text);
     const shownFile = file.startsWith(home) ? file.slice(home.length + 1) : file;
     if (!config) {
@@ -2168,7 +2709,7 @@ try {
     if (!(Number.isInteger(n) && n >= 1) || !why) throw new Error("Usage: close <n> <why it no longer needs deciding>, n as `next` counts.");
     const who = config ? personName([]) : gitName();
     const items = config ? await openItems(config) : openItemsOf(localRecords(local.dir), undefined, who);
-    if (items.length === 0) throw new Error(config ? "Nothing is left to decide in the team's records on this machine." : "Nothing is left to decide in this repository's decisions/.");
+    if (items.length === 0) throw new Error(config ? "Nothing is left to decide in the team's records on this machine." : `Nothing is left to decide in this repository's ${local.rel}/.`);
     const item = items[(n - 1) % items.length];
     const file = config ? await localRecordFile(config, marker, item) : join(local.dir, item.file);
     let text = readFileSync(file, "utf8");
@@ -2177,7 +2718,7 @@ try {
     text = appendUnder(text, [w.answers, "답한 것", "Answers", "答えたこと"], `- ${item.record}: ${item.item}`);
     text = appendUnder(text, ["Changes"], `- ${today}${who ? ` ${who}` : ""}: ${w.closed}: ${item.item} — ${why}`);
     writeFileSync(file, text);
-    if (!config) console.log(`Closed "${item.item}" on decisions/${basename(file)}: the line stays under its Changes, and \`next\` offers it no more. Nothing was sent anywhere; commit it in the same pull request. Reopen it with \`reopen ${basename(file)} ${item.item}\`.`);
+    if (!config) console.log(`Closed "${item.item}" on ${local.rel}/${basename(file)}: the line stays under its Changes, and \`next\` offers it no more. Nothing was sent anywhere; commit it in the same pull request. Reopen it with \`reopen ${basename(file)} ${item.item}\`.`);
     else {
       const shared = await shareRecord(config, file);
       console.log(`Closed "${item.item}" on ${basename(file)} (record ${shared.id}, change ${shared.seq}): the line stays under its Changes, and the first screen and \`next\` offer it no more. Reopen it with \`reopen ${basename(file)} ${item.item}\`.`);
@@ -2216,7 +2757,7 @@ try {
     const who = config ? personName([]) : gitName();
     const text = appendUnder(lines.join("\n"), ["Changes"], `- ${new Date().toISOString().slice(0, 10)}${who ? ` ${who}` : ""}: ${w.reopened}: ${sameItem(words)}`);
     writeFileSync(file, text);
-    if (!config) console.log(`Reopened "${sameItem(words)}" on decisions/${basename(file)}: \`next\` offers it again, and the line that closed it stays under Changes. Nothing was sent anywhere; commit it in the same pull request.`);
+    if (!config) console.log(`Reopened "${sameItem(words)}" on ${local.rel}/${basename(file)}: \`next\` offers it again, and the line that closed it stays under Changes. Nothing was sent anywhere; commit it in the same pull request.`);
     else {
       const shared = await shareRecord(config, file);
       console.log(`Reopened "${sameItem(words)}" on ${basename(file)} (record ${shared.id}, change ${shared.seq}): the first screen and \`next\` offer it again, and the line that closed it stays under Changes.`);
@@ -2224,7 +2765,7 @@ try {
   } else if (cmd === "bundle-record") {
     // The bundle's answers kept as one record for the change (0.25), with a Who chose line for every choice.
     const { config, marker, local, why } = folderMode();
-    if (!config && !local) throw new Error(`${why} \`bundle-record\` writes to a decisions/ folder at the root of the repository; there is none here.`);
+    if (!config && !local) throw new Error(`${why} \`bundle-record\` writes to the repository's decision records folder (decisions/, or one it already has such as docs/adr); there is none here.`);
     const args = [sub, ...rest].filter((a) => a !== undefined);
     const source = args.find((a) => !a.startsWith("--"));
     const bundle = parseAnswered(!source || source === "-" ? readFileSync(0, "utf8") : readFileSync(source, "utf8"));
@@ -2233,7 +2774,7 @@ try {
     checkBundle({ ...bundle, change: [bundle.change, bundle.title, bundle.happened].filter(Boolean).join("\n") });
     const today = new Date().toISOString().slice(0, 10);
     const home = config ? marker.dir : local.root;
-    const file = newRecordFile({ dir: home }, today, slugOf(bundle.title) || "bundle");
+    const file = newRecordFile({ dir: home, rel: config ? undefined : local.rel }, today, slugOf(bundle.title) || "bundle");
     const text = bundleRecord(bundle, { by: config ? personName([]) : gitName(), today });
     writeFileSync(file, text);
     const t = tallyOf(trailOf(text));
@@ -2248,7 +2789,7 @@ try {
     if (!file || !existsSync(file) || from !== "card" || !(kind === "other" || kindOf(kind))) throw new Error(`Usage: trail <record file> card <kind>, kind one of ${KINDS.map((k) => k.key).join(", ")}, or other.`);
     const text = readFileSync(file, "utf8");
     const title = /^# (.+)$/m.exec(text)?.[1] ?? basename(file, ".md");
-    writeFileSync(file, withTrail(text, [trailLine("person", "card", kindOf(kind)?.key ?? "other", "chose", title)]));
+    writeFileSync(file, withTrail(text, [trailLine("person", "card", kindOf(kind)?.key ?? "other", "chose", title, textLanguage(text))]));
     console.log(`${basename(file)}: Who chose says the person chose it, on a card.`);
   } else if (cmd === "tally") {
     // Who chose, counted over a folder's records (0.25): the share of hard-to-undo choices the person settled before the
@@ -2279,34 +2820,39 @@ try {
         ].join("\n"),
       );
   } else if (cmd === "gate") {
-    // Before the merge (0.25), for a repository's CI: a change whose diff holds a choice hard to undo must carry the
-    // record of its bundle (a record under decisions/ with Who chose lines), or a commit saying there was none to check
-    // (a "Beaket-Choices: none" line). Otherwise it exits 1 and lists the choices. Nothing is sent anywhere.
+    // Before the merge (0.25; 0.26 reads the repository's structure, not words), for a repository's CI: a change to a
+    // database's structure or a new call to an outside service must carry the record of its bundle (a record in the
+    // repository's decision records folder with Who chose lines), or a commit saying there was none to check (a
+    // "Beaket-Choices: none" line). Otherwise it exits 1 and lists what it found. Nothing is sent anywhere, and nothing
+    // is kept in the repository for it: where the structure is written and which outside services the code uses are
+    // worked out from the repository's own config and dependency lists each time.
     const args = [sub, ...rest].filter((a) => a !== undefined);
     const at = args.indexOf("--base");
     const from = branchBase(at >= 0 ? args[at + 1] : undefined);
-    const git = (...a) => execFileSync("git", ["-c", "core.quotepath=off", ...a], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+    const git = (...a) => execFileSync("git", ["-c", "core.quotepath=off", ...a], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
     const root = git("rev-parse", "--show-toplevel").trim();
-    const diff = changeDiff(from);
-    const hits = choicesOf(diff, gateKindOf(diff));
-    const hard = hits.filter((h) => HARD.has(h.kind));
-    const changed = [...git("diff", "--name-only", "--diff-filter=AM", from, "--", "decisions/").split("\n"), ...git("ls-files", "--others", "--exclude-standard", "--", "decisions/").split("\n")]
-      .filter((f) => f.endsWith(".md") && existsSync(join(root, f)))
-      .map((f) => ({ file: f, trail: trailOf(readFileSync(join(root, f), "utf8")) }))
+    const changes = treeChanges(git, from, null);
+    const hits = gateFindings(gitTree(git, from), gitTree(git, null, root), changes);
+    const recordDir = (f) => RECORD_DIRS.some((d) => f.startsWith(`${d}/`) && !f.slice(d.length + 1).includes("/"));
+    const changed = changes
+      .filter((c) => (c.status === "A" || c.status === "M" || c.status === "R") && c.path.endsWith(".md") && recordDir(c.path) && existsSync(join(root, c.path)))
+      .map((c) => ({ file: c.path, trail: trailOf(readFileSync(join(root, c.path), "utf8")) }))
       .filter((r) => r.trail.length);
     const none = /^Beaket-Choices:\s*none\s*$/im.test(git("log", "--format=%B", `${from}..HEAD`));
     const t = tallyOf(changed.flatMap((r) => r.trail));
+    const folder = recordDirIn(root) ?? "decisions";
+    const list = (n) => hits.slice(0, n).map((h) => `  ${h.kind}  ${h.where}  ${h.lines[0]}`);
     let verdict;
     if (changed.length) verdict = `Pass: ${changed.map((r) => r.file).join(", ")} keep${changed.length === 1 ? "s" : ""} who chose what. Hard to undo: ${tallyLine(t.hard)}. All kinds: ${tallyLine(t.all)}.`;
-    else if (!hard.length) verdict = `Pass: no changed line of a kind hard to undo${hits.length ? ` (${hits.length} default(s) or limit(s) only)` : ""}.`;
-    else if (none) verdict = `Pass: a commit says there was no choice to check (Beaket-Choices: none), though the diff has ${hard.length} line(s) of a kind hard to undo; a reviewer can look at them:\n${hard.slice(0, 10).map((h) => `  ${h.kind}  ${h.where}`).join("\n")}`;
+    else if (!hits.length) verdict = "Pass: no change to a database's structure and no new call to an outside service.";
+    else if (none) verdict = `Pass: a commit says there was no choice to check (Beaket-Choices: none), though the change has ${hits.length} place(s) hard to undo; a reviewer can look at them:\n${list(10).join("\n")}`;
     else {
       process.exitCode = 1;
       verdict = [
-        `Not ready to merge: the diff has ${hard.length} changed place(s) of a kind hard to undo, and no record says who chose them.`,
-        ...hard.slice(0, 10).map((h) => `  ${h.kind}  ${h.where}  ${h.lines[0]}`),
-        ...(hard.length > 10 ? [`  … and ${hard.length - 10} more`] : []),
-        "Before the merge, the author answers the bundle of what the AI chose (in Claude Code with the Beaket plugin: ask it to show the bundle), and its record goes in this pull request under decisions/. When none of these is a real choice, end a commit message with the line: Beaket-Choices: none",
+        `Not ready to merge: the change has ${hits.length} place(s) hard to undo (a database's structure, or a new call to an outside service), and no record says who chose them.`,
+        ...list(10),
+        ...(hits.length > 10 ? [`  … and ${hits.length - 10} more`] : []),
+        `Before the merge, the author answers the bundle of what the AI chose (in Claude Code with the Beaket plugin: ask it to show the bundle), and its record goes in this pull request under ${folder}/. When none of these is a real choice, end a commit message with the line: Beaket-Choices: none`,
       ].join("\n");
     }
     console.log(verdict);
@@ -2388,13 +2934,13 @@ try {
       }
       list = await index(config);
     } else {
-      list = localIndex(local.dir);
+      list = localIndex(local.dir, local.rel);
       // git keeps no empty folder, so a new clone would have no decisions/ and hear nothing: until the first record,
       // the folder holds a .gitkeep, made here when it is empty.
       if (readdirSync(local.dir).length === 0) {
         try {
           writeFileSync(join(local.dir, ".gitkeep"), "");
-          gitkeep = "decisions/ was empty, and git keeps no empty folder: decisions/.gitkeep was made so that a new clone keeps it. Say so in one line, and that it goes in the next commit.";
+          gitkeep = `${local.rel}/ was empty, and git keeps no empty folder: ${local.rel}/.gitkeep was made so that a new clone keeps it. Say so in one line, and that it goes in the next commit.`;
         } catch {}
       }
     }
@@ -2403,9 +2949,9 @@ try {
     const teamNote = !config && Object.keys(readAll().teams).length && findMarker() ? [why] : [];
     const share = config
       ? `To share a new record: node ${self} push <file>.`
-      : "A record is shared as the code is: commit the file under decisions/, in the same pull request as the change it belongs to. Nothing is sent to Beaket from this repository. Sharing records with a Beaket team, end-to-end encrypted, is a beta the person turns on themselves with the team skill; do not offer it unasked.";
+      : `A record is shared as the code is: commit the file under ${local.rel}/, in the same pull request as the change it belongs to. A record is the team's own document: plain Markdown that reads without Beaket. Nothing is sent to Beaket from this repository. Sharing records with a Beaket team, end-to-end encrypted, is a beta the person turns on themselves with the team skill; do not offer it unasked.`;
     if (list.length === 0) {
-      const head = config ? `This machine is in a Beaket team with no decision records yet${note}.` : "This repository keeps its decision records in decisions/ (Beaket, without a team), and has none yet.";
+      const head = config ? `This machine is in a Beaket team with no decision records yet${note}.` : `This repository keeps its decision records in ${local.rel}/ (Beaket, without a team), and has none yet.`;
       out([...teamNote, head, ...(gitkeep ? [gitkeep] : []), card, share].join("\n"));
       process.exit(0);
     }
@@ -2418,7 +2964,7 @@ try {
       : list.map((r) => `- ${r.title} (${r.date}) — ${r.file}${r.status !== "decided" ? ` [${r.status}]` : ""}`);
     const head = config
       ? `Your team's decision records (Beaket)${note}, newest first, sealed on this machine: open one with node ${self} read <file>, all with node ${self} read --all, or search them with node ${self} search <words>; to change one that is not in this repository, write it out with node ${self} read <file> --out decisions/<file> first and edit that file.`
-      : `This repository's decision records (Beaket, without a team), newest first, in decisions/ at the root of the repository (${local.root}): read a file there to open one, and search the folder for words.`;
+      : `This repository's decision records (Beaket, without a team), newest first, in ${local.rel}/ at the root of the repository (${local.root}): read a file there to open one, and search the folder for words.`;
     const against = config
       ? `When a request goes against a record, stop before doing anything and say so in at most five lines: the record's title, date and file name, its decision, and the reason in the decider's words, with one source link. Then ask the person one question only: did the premise change? Check the record's Premises first; a premise the world no longer meets is the contradiction to name. If they say yes, update the record (the change, the date and who, under Changes), share it (node ${self} push <file>) and run node ${self} answer <file> changed; if they say no, run node ${self} answer <file> unchanged and drop or change the action. A record marked [questioned] or [changed] above has an open question or a changed premise: read its Changes before relying on it.`
       : "When a request goes against a record, stop before doing anything and say so in at most five lines: the record's title, date and file name, its decision, and the reason in the decider's words, with one source link. Then ask the person one question only: did the premise change? Check the record's Premises first; a premise the world no longer meets is the contradiction to name. If they say yes, update the record (the change, the date and who, under Changes, and Status: changed when the decision no longer stands as written) and put it in the same pull request; if they say no, drop or change the action. A record marked [open] above holds a question nobody has answered yet; one marked [changed], a changed premise: read its Changes before relying on it.";
