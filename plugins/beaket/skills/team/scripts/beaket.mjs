@@ -454,7 +454,7 @@ function folderForm(file) {
     .slice(-5)
     .reverse();
   if (!theirs.length) return null;
-  const form = { values: [], heads: null, front: null, style: null, date: null, status: null, deciders: null, h1: false };
+  const form = { values: [], heads: null, front: null, style: null, date: null, status: null, deciders: null, h1: false, deciderValues: [] };
   for (const text of theirs) {
     const { front, top, sections } = partsOf(text);
     form.front ??= front?.map((f) => f.key) ?? null;
@@ -464,7 +464,10 @@ function folderForm(file) {
     if (sections.length > (form.heads?.length ?? 0)) form.heads = sections.map((s) => s.head);
     for (const f of front ?? []) {
       if (!form.date && /^\d{4}-\d{2}-\d{2}/.test(f.value)) form.date = { front: f.key };
-      if (DECIDERS.test(f.key)) form.deciders ??= { front: f.key };
+      if (DECIDERS.test(f.key)) {
+        form.deciders ??= { front: f.key };
+        form.deciderValues.push(f.value);
+      }
       if (STATE_ANY.test(f.value)) {
         form.status ??= { front: f.key };
         form.values.push(f.value);
@@ -475,7 +478,10 @@ function folderForm(file) {
       if (!got) continue;
       form.style ??= got.style;
       if (!form.date && /^\d{4}-\d{2}-\d{2}/.test(got.value)) form.date = { label: got.label, style: got.style };
-      if (DECIDERS.test(got.label)) form.deciders ??= { label: got.label, style: got.style };
+      if (DECIDERS.test(got.label)) {
+        form.deciders ??= { label: got.label, style: got.style };
+        form.deciderValues.push(got.value);
+      }
       if (STATE_ANY.test(got.value)) {
         form.status ??= { label: got.label, style: got.style };
         form.values.push(got.value.replace(/\.$/, ""));
@@ -552,8 +558,9 @@ function asTheFolderShape(file, text) {
         if (form.status.front) fm.push(`${form.status.front}: ${status}`);
         else if (form.status.label) lines.push(form.status.style.replace("{L}", form.status.label).replace("{V}", status));
       } else if (/^(decided by|결정한 사람|결정자|決めた人|決定者)$/i.test(h.label) && form.deciders) {
-        if (form.deciders.front) fm.push(`${form.deciders.front}: ${h.value}`);
-        else lines.push(form.deciders.style.replace("{L}", form.deciders.label).replace("{V}", h.value));
+        const who = theirDecider(form, h.value, dirname(file));
+        if (form.deciders.front) fm.push(`${form.deciders.front}: ${who.startsWith("@") ? JSON.stringify(who) : who}`);
+        else lines.push(form.deciders.style.replace("{L}", form.deciders.label).replace("{V}", who));
       } else if (h.front) fm.push(`${h.label}: ${h.value}`);
       else lines.push(restyle(h.label, h.value));
     }
@@ -638,6 +645,38 @@ function personName(rest) {
   if (at >= 0 && rest[at + 1]) return rest[at + 1];
   const git = spawnSync("git", ["config", "user.name"], { encoding: "utf8" });
   return (git.status === 0 && git.stdout.trim()) || userInfo().username;
+}
+
+// Who decided, as the team's records name people: when most of theirs name a GitHub account ("@jin"), the person
+// writing (git config user.name) is named by theirs, found without asking or guessing: git config github.user, a
+// GitHub no-reply address in user.email, or the one account named as the decider on every record in the folder that
+// this person's commits added. Anyone else, or no account found, keeps the name as written.
+function githubHandle(dir) {
+  const cfg = (k) => spawnSync("git", ["config", k], { cwd: dir, encoding: "utf8" }).stdout?.trim() ?? "";
+  const set = cfg("github.user");
+  if (/^[A-Za-z0-9-]{1,39}$/.test(set)) return set;
+  const email = cfg("user.email");
+  const noreply = /^(?:\d+\+)?([A-Za-z0-9-]{1,39})@users\.noreply\.github\.com$/i.exec(email)?.[1];
+  if (noreply) return noreply;
+  if (!email) return null;
+  const log = spawnSync("git", ["-c", "core.quotepath=off", "log", "--diff-filter=A", "-F", `--author=<${email}>`, "--format=", "--name-only", "--", "."], { cwd: dir, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  if (log.status !== 0) return null;
+  const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: dir, encoding: "utf8" }).stdout.trim();
+  const handles = new Set();
+  for (const p of new Set(log.stdout.split("\n").filter((x) => x.endsWith(".md")))) {
+    const file = join(top, p);
+    if (!existsSync(file)) continue;
+    const { front, top: lines } = partsOf(readFileSync(file, "utf8"));
+    const named = [...(front ?? []).filter((x) => DECIDERS.test(x.key)).map((x) => x.value), ...lines.map((l) => labelLine(l)).filter((x) => x && DECIDERS.test(x.label)).map((x) => x.value)];
+    for (const v of named) if (/^@[A-Za-z0-9-]{1,39}$/.test(v)) handles.add(v.slice(1));
+  }
+  return handles.size === 1 ? [...handles][0] : null;
+}
+function theirDecider(form, value, dir) {
+  const at = form.deciderValues.filter((v) => /^@[A-Za-z0-9-]{1,39}$/.test(v));
+  if (value.startsWith("@") || at.length * 2 <= form.deciderValues.length || value !== gitName()) return value;
+  const handle = githubHandle(dir);
+  return handle ? `@${handle}` : value;
 }
 
 // Without a team (0.24), who decided or handed a record is only `git config user.name`; with none, the line is left

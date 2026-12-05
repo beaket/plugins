@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -609,13 +609,50 @@ test("records whose title is in the front matter: listed by that title, and a ne
   assert.equal(out.code, 0, out.err);
   const [file] = r.records().filter((f) => f.includes("주문"));
   const rec = r.read(file);
-  assert.match(rec, /^---\ntitle: 주문을 파일에 저장하기로 했어요\nstatus: accepted\ndecided_at: \d{4}-\d{2}-\d{2}\nowner: 박서연\n---\n/);
+  assert.match(rec, /^---\ntitle: 주문을 파일에 저장하기로 했어요\nstatus: accepted\ndecided_at: \d{4}-\d{2}-\d{2}\nowner: "@jin"\n---\n/, "the account their records name for this person");
   assert.doesNotMatch(rec, /^# /m, "no heading title where theirs have none");
   assert.match(rec, /^## 당시 상황과 제약$/m);
   assert.match(rec, /^## 결정$/m);
   assert.match(rec, /^## 이유$/m);
   assert.match(r.run(["fit", "decisions/" + file]).out, /nothing to change/);
   assert.equal(JSON.parse(r.run(["next"]).out.replace(/^[^{]*/, "")).title, "주문을 파일에 저장하기로 했어요");
+});
+
+test("where the team's records name a GitHub account as the decider, the person is named by theirs, never guessed", () => {
+  const theirs = (r, name, owner) => writeFileSync(join(r.dir, "decisions", name), `---\ntitle: ${name}\nstatus: accepted\ndecided_at: 2026-11-30\nowner: "${owner}"\n---\n## 결정\n가까운 곳.\n\n## 이유\n멀리 걸으면 자리를 뜬다.\n`);
+  const owner = (r) => {
+    const out = r.run(["bundle-record", "-"], BUNDLE);
+    assert.equal(out.code, 0, out.err);
+    const file = r.records().find((f) => f.includes("주문"));
+    const got = /^owner: (.+)$/m.exec(r.read(file))?.[1];
+    rmSync(join(r.dir, "decisions", file));
+    return got;
+  };
+  // The records this person's commits added all name one account: that is theirs.
+  const r = repo();
+  theirs(r, "2026-11-30-a.md", "@jin");
+  theirs(r, "2026-11-30-b.md", "@jin");
+  r.git("add", "-A");
+  r.git("commit", "-qm", "their records");
+  assert.equal(owner(r), '"@jin"');
+  // A GitHub no-reply address or github.user says it outright.
+  r.git("config", "user.email", "77+seoyeon@users.noreply.github.com");
+  assert.equal(owner(r), '"@seoyeon"');
+  r.git("config", "user.email", "test@example.com");
+  r.git("config", "github.user", "sy-park");
+  assert.equal(owner(r), '"@sy-park"');
+  r.git("config", "--unset", "github.user");
+  // Records naming two accounts: no account is picked, the name stays.
+  theirs(r, "2026-11-30-c.md", "@dana");
+  r.git("add", "-A");
+  r.git("commit", "-qm", "another");
+  assert.equal(owner(r), "박서연");
+  // A team that names people by name: the name, as before.
+  const n = repo();
+  theirs(n, "2026-11-30-a.md", "Jin Park");
+  n.git("add", "-A");
+  n.git("commit", "-qm", "their records");
+  assert.equal(owner(n), "박서연");
 });
 
 test("a Beaket record is known by its shape: not the team's own ADRs, not an ignored file", () => {
