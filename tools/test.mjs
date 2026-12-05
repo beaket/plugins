@@ -488,6 +488,117 @@ test("records in two folders: new ones go to the one with the most, and the sess
   assert.match(out.out, /^Wrote decisions\//);
 });
 
+test("a decisions/ folder at the root turns Beaket on, whatever it holds", () => {
+  const r = repo();
+  writeFileSync(join(r.dir, "decisions", "2026-11-01-orders.md"), "# Orders go to Postgres\n\nWe talked and chose Postgres.\n");
+  r.git("add", "-A");
+  r.git("commit", "-qm", "a record written by hand");
+  const start = r.run(["session-start"]).out;
+  assert.match(start, /in decisions\/ at the root of the repository/);
+  assert.match(start, /Orders go to Postgres/);
+  assert.notEqual(r.run(["bundle-rule"]).out, "");
+});
+
+test("on is kept for the repository: its remote, so every clone and worktree of it is on, and the session gets the rules at once", () => {
+  const r = repo({ decisions: false });
+  r.git("remote", "add", "origin", "https://someone@GitHub.com/Acme/Shop.git");
+  const on = r.run(["on"]);
+  assert.equal(on.code, 0, on.err);
+  assert.match(on.out, /for every clone and worktree/);
+  assert.match(on.out, /Beaket's rules, to follow in this session from now on/);
+  assert.match(on.out, /only folder to offer/);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(r.dir, ".cfg", "on.json"), "utf8")).repos), ["remote:github.com/acme/shop"]);
+  // The only place to offer: the first record goes there without a question.
+  const first = r.run(["bundle-record", "-"], BUNDLE);
+  assert.equal(first.code, 0, first.err);
+  assert.match(first.out, /^Wrote decisions\//);
+  // A worktree and another clone with the same remote, with this machine's settings.
+  const wt = join(r.dir, "..", r.dir.split("/").pop() + "-wt");
+  r.git("worktree", "add", "-q", wt, "main");
+  const env = { ...process.env, BEAKET_CONFIG_DIR: join(r.dir, ".cfg"), BEAKET_CACHE_DIR: join(r.dir, ".cache"), CLAUDECODE: "" };
+  const start = (cwd) => spawnSync(process.execPath, [script, "session-start"], { cwd, encoding: "utf8", env }).stdout;
+  assert.notEqual(start(wt), "");
+  const clone = mkdtempSync(join(tmpdir(), "beaket-clone-"));
+  execFileSync("git", ["clone", "-q", r.dir, clone]);
+  execFileSync("git", ["remote", "set-url", "origin", "git@github.com:acme/shop.git"], { cwd: clone });
+  assert.notEqual(start(clone), "");
+  assert.equal(r.run(["off"]).code, 0);
+  assert.equal(start(wt), "", "off for every clone and worktree too");
+});
+
+test("a team's ADR folder: README and template are not records; every folder is read; two records with one number are named", () => {
+  const r = adrRepo();
+  writeFileSync(join(r.dir, "docs", "adr", "template.md"), "# NUMBER. TITLE\n\nDate: DATE\n\n## Status\n\nSTATUS\n");
+  r.run(["on"]);
+  const first = r.run(["bundle-record", "--folder", "docs/adr", "-"], BUNDLE);
+  assert.equal(first.code, 0, first.err);
+  const start = r.run(["session-start"]).out;
+  assert.doesNotMatch(start, /docs\/adr\/README\.md|docs\/adr\/template\.md/);
+  assert.match(start, /docs\/adr\/0003-/);
+  // Another branch took the same number.
+  writeFileSync(join(r.dir, "docs", "adr", "0003-other.md"), readFileSync(join(r.dir, "docs", "adr", adr(r).find((f) => f.startsWith("0003-주문"))), "utf8").replace("주문을 파일에 저장하기로 했어요", "주문 메일을 보내기로 했어요"));
+  work(r);
+  const gate = r.run(["gate", "--base", "main"]);
+  assert.equal(gate.code, 0, gate.out + gate.err);
+  assert.match(gate.out, /Records share a number: docs\/adr\/0003-/);
+  assert.match(r.run(["session-start"]).out, /share a number/);
+  // A Beaket record in a second folder is listed and counted too.
+  mkdirSync(join(r.dir, "decisions"));
+  writeFileSync(join(r.dir, "decisions", "2026-12-01-mail.md"), readFileSync(join(r.dir, "docs", "adr", "0003-other.md"), "utf8").replace("주문 메일을 보내기로 했어요", "메일은 하루 한 번 보내기로 했어요"));
+  assert.match(r.run(["session-start"]).out, /메일은 하루 한 번/);
+  assert.match(r.run(["tally"]).out, /3 record/);
+});
+
+test("a record takes the form of the team's own: Nygard's status section, date line and headings", () => {
+  const r = adrRepo({ numberedTitles: true });
+  r.run(["on"]);
+  const out = r.run(["bundle-record", "--folder", "docs/adr", "-"], BUNDLE);
+  assert.equal(out.code, 0, out.err);
+  const rec = readFileSync(join(r.dir, "docs", "adr", "0003-주문을-파일에-저장하기로.md"), "utf8");
+  assert.match(rec, /^# 3\. 주문을 파일에 저장하기로 했어요\n\nDate: \d{4}-\d{2}-\d{2}\nDecided by: 박서연\n/);
+  assert.match(rec, /^## Status\n\nAccepted$/m);
+  assert.match(rec, /^## Context\n/m);
+  assert.match(rec, /^## Decision\n/m);
+  assert.ok(rec.indexOf("## Context") < rec.indexOf("## Decision"));
+  assert.match(rec, /^## 누가 정했나$/m, "Beaket's own sections stay");
+  // fit on a record already in their form changes nothing.
+  assert.match(r.run(["fit", "docs/adr/0003-주문을-파일에-저장하기로.md"]).out, /nothing to change/);
+  assert.equal(readFileSync(join(r.dir, "docs", "adr", "0003-주문을-파일에-저장하기로.md"), "utf8"), rec);
+  // A handed question is still proposed.
+  const h = r.run(["hand", "-"], CARD);
+  assert.equal(h.code, 0, h.err);
+  assert.match(readFileSync(join(r.dir, h.out.match(/docs\/adr\/[^\s,]+?\.md/)[0]), "utf8"), /^## Status\n\nProposed$/m);
+});
+
+test("a record takes the form of MADR: front matter and its headings; fit does it for a record written by hand", () => {
+  const r = repo({ decisions: false });
+  mkdirSync(join(r.dir, "docs", "decisions"), { recursive: true });
+  writeFileSync(join(r.dir, "docs", "decisions", "0001-use-x.md"), "---\nstatus: accepted\ndate: 2026-10-01\ndecision-makers: Jin\n---\n\n# Use X\n\n## Context and Problem Statement\n\nWe need X.\n\n## Considered Options\n\n* X\n* Y\n\n## Decision Outcome\n\nChosen option: X.\n");
+  r.git("add", "-A");
+  r.git("commit", "-qm", "madr");
+  r.run(["on"]);
+  const out = r.run(["bundle-record", "--folder", "docs/decisions", "-"], BUNDLE);
+  assert.equal(out.code, 0, out.err);
+  const rec = readFileSync(join(r.dir, "docs", "decisions", "0002-주문을-파일에-저장하기로.md"), "utf8");
+  assert.match(rec, /^---\nstatus: accepted\ndate: \d{4}-\d{2}-\d{2}\ndecision-makers: 박서연\n---\n\n# 주문을/);
+  assert.match(rec, /^## Context and Problem Statement$/m);
+  assert.match(rec, /^## Considered Options$/m);
+  assert.match(rec, /^## Decision Outcome$/m);
+  // A record written by hand in Beaket's own form.
+  const hand = join(r.dir, "docs", "decisions", "0003-hand.md");
+  writeFileSync(hand, "# 메일은 하루 한 번\n\n- Date: 2026-12-05\n- Decided by: 박서연\n\n## 상황\n메일이 많아요.\n\n## 고를 것\n- 매번\n- 하루 한 번\n\n## 결정\n하루 한 번 보내요.\n\n## 왜\n- 시끄러워요\n\n## 이 결정이 맞으려면\n- 메일이 하루 열 통이 넘어요\n\n## 다시 볼 때\n- 고객이 늦다고 할 때\n");
+  const fit = r.run(["fit", "docs/decisions/0003-hand.md"]);
+  assert.equal(fit.code, 0, fit.err);
+  const fitted = readFileSync(hand, "utf8");
+  assert.match(fitted, /^---\nstatus: accepted\ndate: 2026-12-05\n/);
+  assert.match(fitted, /^## Decision Outcome$/m);
+  assert.match(fitted, /^### 왜$/m);
+  assert.match(r.run(["fit", "docs/decisions/0003-hand.md"]).out, /nothing to change/);
+  assert.equal(readFileSync(hand, "utf8"), fitted);
+  assert.match(fitted, /^## 이 결정이 맞으려면$/m, "still known as Beaket's");
+  assert.match(r.run(["session-start"]).out, /메일은 하루 한 번/);
+});
+
 test("a Beaket record is known by its shape: not the team's own ADRs, not an ignored file", () => {
   const r = adrRepo();
   mkdirSync(join(r.dir, "notes"), { recursive: true });

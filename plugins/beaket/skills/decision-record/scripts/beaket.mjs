@@ -57,6 +57,7 @@
 //   node beaket.mjs trail <file> card <kind>       note in a record kept from a card that the person chose it (Who chose, 0.25)
 //   node beaket.mjs tally [folder] [--since D] [--until D] [--json]   count the Who chose lines: the share of choices hard to undo the person settled before the merge
 //   node beaket.mjs on | off                      without a team (0.27): turn Beaket on or off for this repository, on this machine only; where its records go is settled by the records in the repository
+//   node beaket.mjs fit <file>                    without a team (0.27): put a record written by hand in the form of the team's own records in its folder (title, date, status, their sections)
 //   node beaket.mjs gate [--base REF]              for CI before the merge: exit 1 when the branch changed something hard to undo and no record says who chose it
 //   node beaket.mjs hand <file | - | json> [--to <name>] [--dry] [--folder F]   hand a card's question to the team (beaket/beaket#3179): write it as a record left to decide, with no answer, share it, and the first screen offers it; --to names who should answer first; --dry writes the file and shares nothing; without a team, it only writes the file to the repository's records folder (--folder before its first record); a card with a kind gets a Who chose line, handed
 //   node beaket.mjs close <n> <why...>           close the thing to decide `next n` shows, with one line saying it no longer needs deciding; the line stays on its record, and the first screen offers it no more; without a team, in decisions/
@@ -65,10 +66,10 @@
 //                                                without a team, the index of the repository's decisions/ and the same rules, with nothing sent anywhere (0.24)
 //   node beaket.mjs plain-words [--json | --print]   for a second SessionStart hook: in a folder with a team or a decisions/ folder (with --print, in any folder), the plain-words rules (beaket/beaket#3189), in an output of their own so that they take no room from the records' titles
 import { webcrypto as crypto, createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, join, posix, resolve as resolvePath } from "node:path";
+import { basename, dirname, join, posix, relative, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_SERVER = "https://stg.beaket.com";
@@ -242,6 +243,29 @@ const onRepos = () => {
     return {};
   }
 };
+// `on` is kept for the repository, not for the folder it sits in (0.27), so that a worktree, a new clone or a moved
+// folder of the same repository is on too: the address of its remote (its host and path, never a name or a token in
+// it), else the git folder its worktrees share, else the folder itself. An older entry by folder is still read.
+function repoKey(root) {
+  const git = (...a) => {
+    const r = spawnSync("git", a, { cwd: root, encoding: "utf8" });
+    return r.status === 0 ? r.stdout.trim() : "";
+  };
+  const url = git("config", "--get", "remote.origin.url");
+  const m = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/\s]+@)?([^/:\s]+)(?::\d+)?[:/](.+?)(?:\.git)?\/?$/i.exec(url);
+  if (url && m && !/^[a-z]$/i.test(m[1])) return `remote:${m[1].toLowerCase()}/${m[2].replace(/^\/+/, "").toLowerCase()}`;
+  const common = git("rev-parse", "--git-common-dir");
+  if (common) {
+    try {
+      return `git:${realpathSync(resolvePath(root, common))}`;
+    } catch {}
+  }
+  return resolvePath(root);
+}
+const isOnHere = (root) => {
+  const repos = onRepos();
+  return Boolean(repos[repoKey(root)] ?? repos[root]);
+};
 
 // A Beaket record is known by its shape, not by a mark or an id in it, so that it stays the team's plain document: Who
 // chose lines under their heading (0.25), or two of the headings only Beaket's records have, in any of their languages
@@ -282,12 +306,22 @@ function recordOffers(root) {
   return [...own, ...(own.some((o) => o.rel === "decisions") ? [] : [{ rel: "decisions", count: 0 }])];
 }
 const offerWords = (offers) => offers.map((o) => (o.count ? `${o.rel}/ (${o.count} decision record(s) the team already keeps there)` : `${o.rel}/ (a new folder)`)).join(", then ");
+// The one folder there is to offer, when there is only one (a repository with no folder of its own decision records):
+// then nobody is asked, and the first record goes to decisions/.
+const onlyOffer = (root) => {
+  const offers = recordOffers(root);
+  return offers.length === 1 ? offers[0].rel : null;
+};
+const firstWhere = (root) =>
+  onlyOffer(root)
+    ? `the first record goes to ${onlyOffer(root)}/, the only folder to offer, with nothing to ask`
+    : `before the first one, ask the person once where to keep them, offering in this order: ${offerWords(recordOffers(root))}`;
 const askWhere = (root) =>
   `No Beaket record is in this repository yet, so where they go is not settled. Ask the person once, in one question, where to keep the repository's decision records, offering in this order: ${offerWords(recordOffers(root))}. Then run this again with --folder <the folder they chose>. Once that record is merged, everyone's Beaket finds it and keeps new records beside it, without asking; nothing else is kept for it, in the repository or on this machine.`;
 
 // The repository's records folder, or null when Beaket is off here: { root, dir, rel, from, folders }. from is
 // "records" (Beaket's records already there; folders lists every folder that has some, the most first), "empty" (an
-// empty decisions/), or "on" (turned on here on this machine, with no record yet: dir and rel are null until the first).
+// empty decisions/), "folder" (a decisions/ whose files are not shaped as Beaket's), or "on" (turned on here on this machine, with no record yet: dir and rel are null until the first).
 function localDecisions(from = process.cwd()) {
   const git = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: from, encoding: "utf8" });
   const inGit = git.status === 0 && git.stdout.trim();
@@ -299,8 +333,9 @@ function localDecisions(from = process.cwd()) {
     .sort((a, b) => b[1] - a[1] || order(a[0]) - order(b[0]) || a[0].localeCompare(b[0]))
     .map(([rel, n]) => ({ rel, count: n }));
   if (folders.length) return { root, dir: join(root, folders[0].rel), rel: folders[0].rel, from: "records", folders };
-  if (isDirIn(root, "decisions") && recordNames(join(root, "decisions")).length === 0) return { root, dir: join(root, "decisions"), rel: "decisions", from: "empty", folders: [] };
-  if (onRepos()[root]) return { root, dir: null, rel: null, from: "on", folders: [] };
+  // decisions/ at the root is Beaket's own way in (0.24), whatever it holds: records written by hand, or none yet.
+  if (isDirIn(root, "decisions")) return { root, dir: join(root, "decisions"), rel: "decisions", from: recordNames(join(root, "decisions")).length ? "folder" : "empty", folders: [] };
+  if (isOnHere(root)) return { root, dir: null, rel: null, from: "on", folders: [] };
   return null;
 }
 
@@ -315,7 +350,11 @@ function recordPlace(local, args) {
     if (rel && rel !== local.rel) throw new Error(`This repository keeps Beaket's records in ${local.rel}/ already, so every new one goes there, for everyone; leave --folder out.`);
     return local;
   }
-  if (!rel) throw new Error(askWhere(local.root));
+  if (!rel) {
+    const only = onlyOffer(local.root);
+    if (!only) throw new Error(askWhere(local.root));
+    return { ...local, rel: only, dir: join(local.root, only) };
+  }
   if (rel === "." || rel.startsWith("../") || rel === ".." || posix.isAbsolute(rel) || /^[A-Za-z]:/.test(rel)) throw new Error(`--folder takes a folder inside the repository, relative to its root (${local.root}), such as docs/adr.`);
   return { ...local, rel, dir: join(local.root, rel) };
 }
@@ -325,16 +364,225 @@ function recordPlace(local, args) {
 const splitNote = (local) =>
   local?.folders?.length > 1 ? `Beaket's records in this repository are in more than one folder: ${local.folders.map((f) => `${f.rel}/ (${f.count})`).join(", ")}. New ones go to ${local.rel}/, the one with the most. Say so once, in one line, so that the team can move them into one folder.` : "";
 
+// Every folder Beaket's records are in, so that a record in a second folder is still read (listed, offered by `next`,
+// counted by `tally`) until the team moves it: { rel, dir } each, the one new records go to first.
+const recordFolders = (local) => (local?.folders?.length ? local.folders.map((f) => ({ rel: f.rel, dir: join(local.root, f.rel) })) : local?.dir && existsSync(local.dir) ? [{ rel: local.rel, dir: local.dir }] : []);
+
+// Two records of one folder with the same number (0005-a.md and 0005-b.md), as two branches written at once leave
+// them: their files, so that the session and `gate` say so.
+const isDated = (n) => /^\d{4}-\d{2}-\d{2}|^\d{8}[-_]/.test(n);
+function numberClashes(folders) {
+  const out = [];
+  for (const { dir, rel } of folders) {
+    const by = {};
+    for (const n of existsSync(dir) ? recordNames(dir) : []) {
+      const m = isDated(n) ? null : /^(?:[A-Za-z]+-)?(\d+)[-_]/.exec(n);
+      if (m) (by[Number(m[1])] ??= []).push(`${rel}/${n}`);
+    }
+    out.push(...Object.values(by).filter((files) => files.length > 1));
+  }
+  return out;
+}
+const clashNote = (folders) => {
+  const clashes = numberClashes(folders);
+  return clashes.length ? `Records share a number: ${clashes.map((f) => f.join(" and ")).join("; ")}. Say so once, in one line: the newer one takes the next free number (its file name, and its title's number when it has one), in its own pull request.` : "";
+};
+
 const OFF_HERE = "Beaket is not on in this repository: it holds no Beaket record yet, and a folder of the team's own decision records (docs/adr and the like) does not turn it on. To use Beaket here, the person turns it on for this repository on this machine (`on`); the first record then goes where they choose.";
 
-// A record written into a folder whose records number their titles as their file names ("# 7. Use Postgres", as
-// adr-tools writes them) gets the same number in its title, so that it reads as one of the team's own.
-function asTheFolderTitles(file, text) {
-  const others = recordNames(dirname(file)).filter((n) => n !== basename(file));
+// A record written into a folder of the team's own decision records takes their form (0.27), so that it reads as one of
+// theirs: its title numbered as theirs are ("# 7. Use Postgres", as adr-tools writes them), its date and status where
+// and as theirs are (a line under the title, a Status section or the front matter), the status in their own word for
+// it, and its sections under their headings where their records have the same section (Context, Considered Options,
+// Decision, Consequences and the like, in the forms ADR templates use). What theirs have no place for (who chose, what
+// is still open, the details for AI) keeps Beaket's headings after theirs, so that `next`, `tally` and `gate` still
+// read it; and when that would leave it no longer known as Beaket's, its headings stay Beaket's.
+const STATE_ANY = /^(proposed|accepted|rejected|deprecated|superseded\b.*|draft|approved|decided|adopted|open|under review|제안됨?|승인됨?|채택됨?|결정됨|기각됨?|폐기됨?|대체됨|검토 ?중|提案(中)?|承認(済み)?|採用|却下|廃止|検討中)\.?$/i;
+const STATE_DONE = /^(accepted|approved|decided|adopted|승인됨?|채택됨?|결정됨|承認(済み)?|採用)\.?$/i;
+const STATE_OPEN = /^(proposed|draft|open|under review|제안됨?|검토 ?중|提案(中)?|検討中)\.?$/i;
+const STATUS_HEAD = /^(status|상태|状態|ステータス)$/i;
+const DECIDERS = /^(deciders|decision-makers|decision makers|decided by|owners?|결정자|결정한 사람|決定者|決めた人)$/i;
+const SLOTS = [
+  ["happened", /^(context|context and problem statement|problem statement|problem|background|배경|맥락|문제|상황|背景|コンテキスト|経緯|問題)$/i],
+  ["choice", /^(considered options|options|options considered|alternatives|alternatives considered|고려한 선택지|고려한 대안|선택지|대안|検討した選択肢|選択肢|代替案)$/i],
+  ["chose", /^(decision|decision outcome|결정|결정 사항|決定|決定事項)$/i],
+  ["why", /^(rationale|justification|reasons?|근거|이유|理由|根拠)$/i],
+  ["changes", /^(consequences|implications|결과|영향|結果|影響)$/i],
+];
+const plainValue = (l) => l.replace(/^\s*[-*]\s+/, "").replace(/\*\*/g, "").trim();
+
+// A record's front matter, its lines above the first section, and its sections.
+function partsOf(text) {
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text);
+  const body = fm ? text.slice(fm[0].length) : text;
+  const at = body.search(/^## /m);
+  const top = (at < 0 ? body : body.slice(0, at)).split("\n");
+  const sections = at < 0 ? [] : body.slice(at).split(/^(?=## )/m).map((part) => {
+    const nl = part.indexOf("\n");
+    return { head: part.slice(3, nl < 0 ? undefined : nl).trim(), body: nl < 0 ? "" : part.slice(nl + 1) };
+  });
+  const front = fm ? fm[1].split(/\r?\n/).map((l) => /^([\w-]+):\s*(.*)$/.exec(l)).filter(Boolean).map((m) => ({ key: m[1], value: m[2].trim().replace(/^["']|["']$/g, "") })) : null;
+  return { front, top, sections };
+}
+// A line "<label>: <value>" under a title, in any of the ways records write one ("Date: …", "* Status: …", "**Date:** …"):
+// its label, its value and its style, the line with {L} and {V} in their places.
+function labelLine(l) {
+  const m = /^(\s*(?:[-*]\s+)?\**)([^:*\n#]{1,40}?)(\**\s*:\s*\**\s*)(\S.*?)(\**)\s*$/.exec(l);
+  if (!m || /^\s*#/.test(l)) return null;
+  return { label: m[2].trim(), value: m[4].trim(), style: `${m[1]}{L}${m[3]}{V}${m[5]}` };
+}
+
+// What the team's own records in the folder share: where their date and status go and how, their words for a status,
+// and their sections in order. Nothing when the folder holds none.
+function folderForm(file) {
+  const dir = dirname(file);
+  if (!existsSync(dir)) return null;
+  const theirs = recordNames(dir)
+    .filter((n) => n !== basename(file))
+    .sort()
+    .map((n) => readFileSync(join(dir, n), "utf8"))
+    .filter((t) => !PRIVATE.test(t) && !isBeaketRecord(t))
+    .slice(-5)
+    .reverse();
+  if (!theirs.length) return null;
+  const form = { values: [], heads: null, front: null, style: null, date: null, status: null, deciders: null };
+  for (const text of theirs) {
+    const { front, top, sections } = partsOf(text);
+    form.front ??= front?.map((f) => f.key) ?? null;
+    // Their headings from the record that has the most of them, the newest when two have as many: a short record (a
+    // Status alone) does not hide the sections their template has.
+    if (sections.length > (form.heads?.length ?? 0)) form.heads = sections.map((s) => s.head);
+    for (const f of front ?? []) {
+      if (!form.date && /^\d{4}-\d{2}-\d{2}/.test(f.value)) form.date = { front: f.key };
+      if (DECIDERS.test(f.key)) form.deciders ??= { front: f.key };
+      if (STATE_ANY.test(f.value)) {
+        form.status ??= { front: f.key };
+        form.values.push(f.value);
+      }
+    }
+    for (const l of top.filter((x) => !/^#\s/.test(x))) {
+      const got = labelLine(l);
+      if (!got) continue;
+      form.style ??= got.style;
+      if (!form.date && /^\d{4}-\d{2}-\d{2}/.test(got.value)) form.date = { label: got.label, style: got.style };
+      if (DECIDERS.test(got.label)) form.deciders ??= { label: got.label, style: got.style };
+      if (STATE_ANY.test(got.value)) {
+        form.status ??= { label: got.label, style: got.style };
+        form.values.push(got.value.replace(/\.$/, ""));
+      }
+    }
+    for (const sec of sections) {
+      const first = sec.body.split("\n").map(plainValue).find(Boolean) ?? "";
+      if (STATUS_HEAD.test(sec.head) || STATE_ANY.test(first)) {
+        form.status ??= { head: sec.head };
+        if (STATE_ANY.test(first)) form.values.push(first.replace(/\.$/, ""));
+      }
+    }
+  }
+  return form;
+}
+
+// Their word for a status of Beaket's: decided, open (a question handed on), or anything else as it is.
+function theirStatus(form, ours) {
+  const most = (re) => {
+    const counts = {};
+    for (const v of form.values.filter((x) => re.test(x))) counts[v] = (counts[v] ?? 0) + 1;
+    return Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0];
+  };
+  const lower = form.values.length && form.values.every((v) => v === v.toLowerCase());
+  const as = (w) => (lower ? w.toLowerCase() : w);
+  if (/^decided$/i.test(ours)) return most(STATE_DONE) ?? as("Accepted");
+  if (/^open$/i.test(ours)) return most(STATE_OPEN) ?? as("Proposed");
+  return ours;
+}
+
+function numberedAsTheFolder(file, text) {
+  const others = existsSync(dirname(file)) ? recordNames(dirname(file)).filter((n) => n !== basename(file)) : [];
   const numberedTitles = others.filter((n) => /^#\s+\d+\.\s/m.test(readFileSync(join(dirname(file), n), "utf8").split("\n").find((l) => /^#\s/.test(l)) ?? ""));
   const n = /^(?:[A-Za-z]+-)?(\d+)[-_]/.exec(basename(file))?.[1];
-  if (!n || !others.length || numberedTitles.length * 2 <= others.length) return text;
+  if (!n || isDated(basename(file)) || !others.length || numberedTitles.length * 2 <= others.length) return text;
   return text.replace(/^# (?!\d+\.\s)(.+)$/m, `# ${Number(n)}. $1`);
+}
+
+const headingKey = (head) => Object.keys(TERMS).find((k) => TERMS[k].heading && headingNames(k).some((n) => n.toLowerCase() === head.toLowerCase()));
+
+function asTheFolderShape(file, text) {
+  const numbered = numberedAsTheFolder(file, text);
+  const form = folderForm(file);
+  if (!form) return numbered;
+  const build = (withSections) => {
+    const { front, top, sections } = partsOf(numbered);
+    const title = top.find((l) => /^#\s/.test(l)) ?? "";
+    // The lines under the title in any style, the front matter and a Status section, so that a record already in the
+    // team's form (fit run twice, or a record that took their form before) keeps its date, status and deciders.
+    const named = (key) => (/^(date|날짜|日付)$/i.test(key) || key === form.date?.front ? "Date" : /^(status|상태|状態)$/i.test(key) || key === form.status?.front ? "Status" : DECIDERS.test(key) ? "Decided by" : null);
+    const heads = [
+      ...(front ?? []).map((x) => ({ label: named(x.key) ?? x.key, value: x.value, front: !named(x.key) })),
+      ...top.filter((l) => !/^#\s/.test(l)).map((l) => labelLine(l)).filter(Boolean).map((h) => ({ ...h, label: named(h.label) ?? h.label })),
+    ];
+    const statusSection = sections.find((s) => STATUS_HEAD.test(s.head));
+    if (statusSection && !heads.some((h) => h.label === "Status")) {
+      const v = statusSection.body.split("\n").map(plainValue).find(Boolean);
+      if (v) heads.push({ label: "Status", value: STATE_DONE.test(v) ? "decided" : STATE_OPEN.test(v) ? "open" : v });
+    }
+    if (statusSection) sections.splice(sections.indexOf(statusSection), 1);
+    const fm = [];
+    const lines = [];
+    const restyle = (label, value) => (form.style ?? "- {L}: {V}").replace("{L}", label).replace("{V}", value);
+    let status = null;
+    for (const h of heads) {
+      if (/^(date|날짜|日付)$/i.test(h.label) && form.date) {
+        if (form.date.front) fm.push(`${form.date.front}: ${h.value}`);
+        else lines.push(form.date.style.replace("{L}", form.date.label).replace("{V}", h.value));
+      } else if (/^(status|상태|状態)$/i.test(h.label) && form.status) {
+        status = theirStatus(form, h.value);
+        if (form.status.front) fm.push(`${form.status.front}: ${status}`);
+        else if (form.status.label) lines.push(form.status.style.replace("{L}", form.status.label).replace("{V}", status));
+      } else if (/^(decided by|결정한 사람|결정자|決めた人|決定者)$/i.test(h.label) && form.deciders) {
+        if (form.deciders.front) fm.push(`${form.deciders.front}: ${h.value}`);
+        else lines.push(form.deciders.style.replace("{L}", form.deciders.label).replace("{V}", h.value));
+      } else if (h.front) fm.push(`${h.label}: ${h.value}`);
+      else lines.push(restyle(h.label, h.value));
+    }
+    // A record that names no status is decided, as the index reads it; it gets the team's word for that where theirs have one.
+    if (!status && form.status) {
+      status = theirStatus(form, "decided");
+      if (form.status.front) fm.push(`${form.status.front}: ${status}`);
+      else if (form.status.label) lines.unshift(form.status.style.replace("{L}", form.status.label).replace("{V}", status));
+    }
+    if (form.front) fm.sort((a, b) => form.front.indexOf(a.split(":")[0]) - form.front.indexOf(b.split(":")[0]));
+    // Beaket's sections keep their order; those the team's records have too take the team's heading, Why goes under
+    // their Decision when they have no section of its own, and their Status section goes where theirs is.
+    const theirHeads = withSections ? (form.heads ?? []) : [];
+    const theirs = (key) => theirHeads.find((h) => h !== form.status?.head && SLOTS.find(([k]) => k === key)?.[1].test(h));
+    const ours = sections.map((sec) => ({ ...sec, key: headingKey(sec.head) }));
+    const whyUnder = !theirs("why") && theirs("chose") && ours.find((o) => o.key === "why");
+    const out = [];
+    for (const o of ours) {
+      if (o === whyUnder) continue;
+      const head = o.key ? theirs(o.key) : undefined;
+      if (!head || out.some((x) => x.head === head)) {
+        out.push(o);
+        continue;
+      }
+      const body = o.key === "chose" && whyUnder ? `${o.body.replace(/\n+$/, "\n")}\n### ${whyUnder.head}\n${whyUnder.body}` : o.body;
+      out.push({ head, body, theirs: true });
+    }
+    if (whyUnder && !out.some((x) => x.body.includes(`### ${whyUnder.head}`))) out.push(whyUnder);
+    if (form.status?.head && status) {
+      const order = form.heads ?? [];
+      const at = order.indexOf(form.status.head);
+      const after = out.findLastIndex((x) => x.theirs && order.indexOf(x.head) >= 0 && order.indexOf(x.head) < at);
+      out.splice(at <= 0 ? 0 : after + 1, 0, { head: form.status.head, body: `\n${status}\n\n` });
+    }
+    const head = [...(fm.length || form.front ? ["---", ...fm, "---", ""] : []), title, "", ...lines, ""].join("\n");
+    return `${head}\n${out.map((o) => `## ${o.head}\n${o.body.endsWith("\n") ? o.body : `${o.body}\n`}`).join("")}`.replace(/\n{3,}/g, "\n\n");
+  };
+  for (const withSections of [true, false]) {
+    const shaped = build(withSections);
+    if (isBeaketRecord(shaped) || !isBeaketRecord(numbered)) return shaped;
+  }
+  return numbered;
 }
 
 // The folder's mode: its trusted team ({ config, marker }), else its decisions/ folder ({ local, why }), else
@@ -346,19 +594,28 @@ function folderMode() {
   return local ? { ...team, local } : team;
 }
 
-// The records in the records folder, newest first, as the session is told of them: title, date, status and file.
-function localIndex(dir, rel = "decisions") {
-  return (dir ? readdirSync(dir) : [])
-    .filter((f) => f.endsWith(".md"))
-    .flatMap((f) => {
-      const file = join(dir, f);
-      const text = readFileSync(file, "utf8");
-      if (PRIVATE.test(text)) return [];
-      const title = shown(/^# (.+)$/m.exec(text)?.[1] ?? basename(f, ".md"), 80);
-      const date = day(line(text, ["Date", "날짜", "日付"])) ?? headOf(text).day ?? day(f.slice(0, 10)) ?? statSync(file).mtime.toISOString().slice(0, 10);
-      const status = shown(line(text, ["Status", "상태", "状態"]) ?? "decided", 20).toLowerCase();
-      return [{ file: `${rel}/${shown(f, 80)}`, title, date, status }];
-    })
+// The records in the records folders, newest first, as the session is told of them: title, date, status and file. A
+// folder's README, index and template are not records (0.27). A status in the team's word for decided (Accepted) is
+// decided, and one written as a Status section is read too.
+function statusOf(text) {
+  const raw = line(text, ["Status", "상태", "状態"]) ?? section(text, ["Status", "상태", "状態", "ステータス"]).split("\n").map(plainValue).find(Boolean);
+  const s = (raw ?? "decided").replace(/\.$/, "");
+  return STATE_DONE.test(s) ? "decided" : shown(s, 20).toLowerCase();
+}
+function localIndex(folders) {
+  return folders
+    .flatMap(({ dir, rel }) =>
+      readdirSync(dir)
+        .filter((f) => f.endsWith(".md") && !notARecord(f))
+        .flatMap((f) => {
+          const file = join(dir, f);
+          const text = readFileSync(file, "utf8");
+          if (PRIVATE.test(text)) return [];
+          const title = shown(/^# (.+)$/m.exec(text)?.[1] ?? basename(f, ".md"), 80);
+          const date = day(line(text, ["Date", "날짜", "日付"])) ?? headOf(text).day ?? day(f.slice(0, 10)) ?? statSync(file).mtime.toISOString().slice(0, 10);
+          return [{ file: `${rel}/${shown(f, 80)}`, title, date, status: statusOf(text) }];
+        }),
+    )
     .sort((a, b) => b.date.localeCompare(a.date) || a.file.localeCompare(b.file))
     .slice(0, INDEX_SIZE);
 }
@@ -689,8 +946,10 @@ async function cachedRecord(c, which) {
 // and Supersedes. Nothing of Decision, Why or Rejected. The label, owner and links go sealed (passportBody).
 
 const MAX_LABEL = 80;
-const line = (text, names) => new RegExp(`^- (?:${names.join("|")}):\\s*(.+?)\\s*$`, "m").exec(text)?.[1];
-const day = (s) => (s && /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10) : undefined);
+// 0.27: a record that took the form of a team's own records writes "Date: …", "* Status: …" or "date: …" in its front
+// matter, so a label line is read in any of those ways.
+const line = (text, names) => new RegExp(`^(?:[-*]\\s+)?(?:\\*\\*)?(?:${names.join("|")})(?:\\*\\*)?\\s*:(?:\\*\\*)?\\s*(.+?)\\s*$`, "mi").exec(text)?.[1];
+const day = (s) => (s && /^["']?\d{4}-\d{2}-\d{2}/.test(s) ? s.replace(/^["']/, "").slice(0, 10) : undefined);
 
 function section(text, names) {
   const heading = new RegExp(`^## (?:${names.join("|")})\\s*$`, "m").exec(text);
@@ -897,10 +1156,14 @@ async function openItems(config, today = new Date().toISOString().slice(0, 10), 
 
 // Without a team (0.25): the records of the repository's decisions/, read where they are, each named by its file name
 // without .md, which is what an Answers line of another record names it by. A private record is never read.
-function localRecords(dir) {
-  return (dir ? readdirSync(dir) : [])
-    .filter((f) => f.endsWith(".md"))
-    .map((f) => ({ id: basename(f, ".md"), name: f, text: readFileSync(join(dir, f), "utf8"), at: statSync(join(dir, f)).mtime }))
+// 0.27: in every folder Beaket's records are in, each named by its path from the repository's root.
+function localRecords(folders) {
+  return folders
+    .flatMap(({ dir, rel }) =>
+      readdirSync(dir)
+        .filter((f) => f.endsWith(".md") && !notARecord(f))
+        .map((f) => ({ id: basename(f, ".md"), name: `${rel}/${f}`, text: readFileSync(join(dir, f), "utf8"), at: statSync(join(dir, f)).mtime })),
+    )
     .filter((r) => !PRIVATE.test(r.text));
 }
 
@@ -2190,8 +2453,17 @@ const slugOf = (title) => Array.from(title.normalize("NFC").toLowerCase().replac
 function newRecordFile(marker, today, slug) {
   const dir = join(marker.dir, marker.rel ?? "decisions");
   mkdirSync(dir, { recursive: true });
-  const names = readdirSync(dir).filter((n) => n.endsWith(".md") && !/^(readme|index|template)\b/i.test(n));
-  const dated = (n) => /^\d{4}-\d{2}-\d{2}|^\d{8}[-_]/.test(n);
+  // 0.27: the numbers the default branch has taken since this branch left it count too, so that two branches are less
+  // likely to take the same number.
+  const onBase = () => {
+    for (const ref of ["origin/HEAD", "origin/main", "origin/master"]) {
+      const r = spawnSync("git", ["-c", "core.quotepath=off", "ls-tree", "--name-only", `${ref}:${(marker.rel ?? "decisions").split("\\").join("/")}`], { cwd: marker.dir, encoding: "utf8" });
+      if (r.status === 0) return r.stdout.split("\n").filter(Boolean);
+    }
+    return [];
+  };
+  const names = [...new Set([...readdirSync(dir), ...onBase()])].filter((n) => n.endsWith(".md") && !notARecord(n));
+  const dated = isDated;
   const numbered = names.map((n) => (dated(n) ? null : /^([A-Za-z]+-)?(\d+)[-_]/.exec(n))).filter(Boolean);
   const name = (n) => {
     const more = n ? `-${n + 1}` : "";
@@ -2621,9 +2893,12 @@ try {
       : local
         ? [
             local.dir
-              ? `This folder has no Beaket team. Its records are kept in ${local.dir} and shared as the code is, by committing them; nothing is sent to Beaket. Sharing with a team, end-to-end encrypted, is a beta the person turns on with the team skill.`
-              : `This folder has no Beaket team. Beaket is on in this repository on this machine, and it holds no decision record yet: before writing the first, ask the person once where to keep the repository's decision records, offering in this order: ${offerWords(recordOffers(local.root))}; write it there. Once it is merged, every teammate's Beaket follows that folder. Nothing is sent to Beaket.`,
+              ? `This folder has no Beaket team. Its records are kept in ${recordFolders(local).map((f) => f.dir).join(" and ") || local.dir} and shared as the code is, by committing them; nothing is sent to Beaket. New ones go to ${local.rel}/${local.from === "records" ? ", written in the form of the team's own records there when it holds some (bundle-record and hand do it; after writing one yourself, run fit <file>)" : ""}. Sharing with a team, end-to-end encrypted, is a beta the person turns on with the team skill.`
+              : onlyOffer(local.root)
+                ? `This folder has no Beaket team. Beaket is on in this repository on this machine, and it holds no decision record yet: the first one goes to ${onlyOffer(local.root)}/, the only folder to offer, with nothing to ask.`
+                : `This folder has no Beaket team. Beaket is on in this repository on this machine, and it holds no decision record yet: before writing the first, ask the person once where to keep the repository's decision records, offering in this order: ${offerWords(recordOffers(local.root))}; write it there, then run fit <file> so that it takes the form of the team's own records there. Once it is merged, every teammate's Beaket follows that folder. Nothing is sent to Beaket.`,
             ...(splitNote(local) ? [splitNote(local)] : []),
+            ...(clashNote(recordFolders(local)) ? [clashNote(recordFolders(local))] : []),
             gitName() ? `Decided by: ${gitName()} (git config user.name), unless the person names someone else.` : "Decided by: no name (git config user.name is empty); leave the Decided by line out unless the person names who decided.",
             ...(Object.keys(all.teams).length ? [why] : []),
           ]
@@ -2768,11 +3043,11 @@ try {
     }
     const n = sub === undefined ? 1 : Number(sub);
     if (!(Number.isInteger(n) && n >= 1)) throw new Error("Usage: next [n], n counting from 1.");
-    const items = config ? await openItems(config) : openItemsOf(localRecords(local.dir), undefined, gitName());
-    if (items.length === 0) console.log(config ? "Nothing is left to decide in the team's records on this machine. Run `pull` to fetch the newest." : local.rel ? `Nothing is left to decide in this repository's ${local.rel}/.` : "Nothing is left to decide: this repository has no decision record yet.");
+    const items = config ? await openItems(config) : openItemsOf(localRecords(recordFolders(local)), undefined, gitName());
+    if (items.length === 0) console.log(config ? "Nothing is left to decide in the team's records on this machine. Run `pull` to fetch the newest." : local.rel ? `Nothing is left to decide in this repository's ${recordFolders(local).map((f) => `${f.rel}/`).join(" and ") || `${local.rel}/`}.` : "Nothing is left to decide: this repository has no decision record yet.");
     else {
       const at = (n - 1) % items.length;
-      const item = config ? items[at] : { ...items[at], file: `${local.rel}/${items[at].file}` };
+      const item = items[at];
       console.log(`(From a teammate's record. ${DATA_NOTE})`);
       console.log(JSON.stringify({ n: at + 1, of: items.length, ...item }, null, 2));
     }
@@ -2795,7 +3070,7 @@ try {
     const file = newRecordFile({ dir: home, rel: config ? undefined : place.rel }, today, slugOf(card.title) || `handed-${b64url(random(4)).toLowerCase().replace(/[^a-z0-9]/g, "")}`);
     let text = handRecord(card, { to, by: config ? personName([]) : gitName(), today });
     if (card.kind) text = withTrail(text, [trailLine("handed", "card", kindOf(card.kind)?.key ?? "other", "handed", card.title, textLanguage(text))]);
-    if (!config) text = asTheFolderTitles(file, text);
+    if (!config) text = asTheFolderShape(file, text);
     writeFileSync(file, text);
     const shownFile = file.startsWith(home) ? file.slice(home.length + 1) : file;
     if (!config) {
@@ -2817,17 +3092,17 @@ try {
     const why = rest.join(" ").trim();
     if (!(Number.isInteger(n) && n >= 1) || !why) throw new Error("Usage: close <n> <why it no longer needs deciding>, n as `next` counts.");
     const who = config ? personName([]) : gitName();
-    const items = config ? await openItems(config) : openItemsOf(localRecords(local.dir), undefined, who);
+    const items = config ? await openItems(config) : openItemsOf(localRecords(recordFolders(local)), undefined, who);
     if (items.length === 0) throw new Error(config ? "Nothing is left to decide in the team's records on this machine." : local.rel ? `Nothing is left to decide in this repository's ${local.rel}/.` : "Nothing is left to decide: this repository has no decision record yet.");
     const item = items[(n - 1) % items.length];
-    const file = config ? await localRecordFile(config, marker, item) : join(local.dir, item.file);
+    const file = config ? await localRecordFile(config, marker, item) : join(local.root, item.file);
     let text = readFileSync(file, "utf8");
     const w = CARD_WORDS[textLanguage(text)];
     const today = new Date().toISOString().slice(0, 10);
     text = appendUnder(text, [w.answers, "답한 것", "Answers", "答えたこと"], `- ${item.record}: ${item.item}`);
     text = appendUnder(text, ["Changes"], `- ${today}${who ? ` ${who}` : ""}: ${w.closed}: ${item.item} — ${why}`);
     writeFileSync(file, text);
-    if (!config) console.log(`Closed "${item.item}" on ${local.rel}/${basename(file)}: the line stays under its Changes, and \`next\` offers it no more. Nothing was sent anywhere; commit it in the same pull request. Reopen it with \`reopen ${basename(file)} ${item.item}\`.`);
+    if (!config) console.log(`Closed "${item.item}" on ${item.file}: the line stays under its Changes, and \`next\` offers it no more. Nothing was sent anywhere; commit it in the same pull request. Reopen it with \`reopen ${basename(file)} ${item.item}\`.`);
     else {
       const shared = await shareRecord(config, file);
       console.log(`Closed "${item.item}" on ${basename(file)} (record ${shared.id}, change ${shared.seq}): the line stays under its Changes, and the first screen and \`next\` offer it no more. Reopen it with \`reopen ${basename(file)} ${item.item}\`.`);
@@ -2846,8 +3121,8 @@ try {
       file = existsSync(sub) ? sub : await localRecordFile(config, marker, record);
     } else {
       if (!local.dir && !existsSync(sub)) throw new Error("This repository has no decision record yet.");
-      file = existsSync(sub) ? sub : join(local.dir, `${basename(sub, ".md")}.md`);
-      if (!existsSync(file)) throw new Error(`No record ${sub} in ${local.dir}.`);
+      file = existsSync(sub) ? sub : recordFolders(local).map((f) => join(f.dir, `${basename(sub, ".md")}.md`)).find((f) => existsSync(f));
+      if (!file) throw new Error(`No record ${sub} in ${recordFolders(local).map((f) => f.dir).join(" or ")}.`);
       record = { name: basename(file), id: basename(file, ".md") };
     }
     const lines = readFileSync(file, "utf8").split("\n");
@@ -2867,7 +3142,7 @@ try {
     const who = config ? personName([]) : gitName();
     const text = appendUnder(lines.join("\n"), ["Changes"], `- ${new Date().toISOString().slice(0, 10)}${who ? ` ${who}` : ""}: ${w.reopened}: ${sameItem(words)}`);
     writeFileSync(file, text);
-    if (!config) console.log(`Reopened "${sameItem(words)}" on ${local.rel}/${basename(file)}: \`next\` offers it again, and the line that closed it stays under Changes. Nothing was sent anywhere; commit it in the same pull request.`);
+    if (!config) console.log(`Reopened "${sameItem(words)}" on ${relative(local.root, resolvePath(file))}: \`next\` offers it again, and the line that closed it stays under Changes. Nothing was sent anywhere; commit it in the same pull request.`);
     else {
       const shared = await shareRecord(config, file);
       console.log(`Reopened "${sameItem(words)}" on ${basename(file)} (record ${shared.id}, change ${shared.seq}): the first screen and \`next\` offer it again, and the line that closed it stays under Changes.`);
@@ -2887,7 +3162,7 @@ try {
     const home = config ? marker.dir : place.root;
     const file = newRecordFile({ dir: home, rel: config ? undefined : place.rel }, today, slugOf(bundle.title) || "bundle");
     let text = bundleRecord(bundle, { by: config ? personName([]) : gitName(), today });
-    if (!config) text = asTheFolderTitles(file, text);
+    if (!config) text = asTheFolderShape(file, text);
     writeFileSync(file, text);
     const t = tallyOf(trailOf(text));
     console.log(
@@ -2910,13 +3185,17 @@ try {
     const opt = (name) => (args.indexOf(name) >= 0 ? args[args.indexOf(name) + 1] : undefined);
     const since = opt("--since");
     const until = opt("--until");
-    const folder = args.find((a, i) => !a.startsWith("--") && !["--since", "--until"].includes(args[i - 1])) ?? localDecisions()?.dir ?? join(process.cwd(), "decisions");
-    if (!existsSync(folder)) throw new Error(`No folder ${folder}.`);
-    const records = readdirSync(folder)
-      .filter((f) => f.endsWith(".md"))
-      .map((f) => {
-        const text = readFileSync(join(folder, f), "utf8");
-        return { file: f, date: day(line(text, ["Date", "날짜", "日付"])) ?? day(f.slice(0, 10)) ?? "", trail: trailOf(text) };
+    // 0.27: without a folder named, every folder Beaket's records are in.
+    const named = args.find((a, i) => !a.startsWith("--") && !["--since", "--until"].includes(args[i - 1]));
+    const folders = named ? [named] : recordFolders(localDecisions()).map((f) => f.dir);
+    if (!folders.length) folders.push(join(process.cwd(), "decisions"));
+    for (const f of folders) if (!existsSync(f)) throw new Error(`No folder ${f}.`);
+    const folder = folders.join(" and ");
+    const records = folders
+      .flatMap((dir) => readdirSync(dir).filter((f) => f.endsWith(".md")).map((f) => [dir, f]))
+      .map(([dir, f]) => {
+        const text = readFileSync(join(dir, f), "utf8");
+        return { file: f, date: day(line(text, ["Date", "날짜", "日付"])) ?? headOf(text).day ?? day(f.slice(0, 10)) ?? "", trail: trailOf(text) };
       })
       .filter((r) => r.trail.length && (!since || r.date >= since) && (!until || r.date <= until));
     const t = tallyOf(records.flatMap((r) => r.trail));
@@ -2969,26 +3248,43 @@ try {
       ].join("\n");
     }
     if (splitNote(local)) verdict += `\n${splitNote(local).replace(/ Say so once.*$/, "")}`;
+    // 0.27: a record this change adds or renames that takes a number another record of its folder has.
+    const mine = new Set(changes.filter((c) => c.status === "A" || c.status === "R").map((c) => c.path));
+    const clashes = numberClashes([...new Set([...changes.map((c) => c.path).filter((p) => p.endsWith(".md")).map((p) => posix.dirname(p)), ...recordFolders(local).map((f) => f.rel)])].map((rel) => ({ rel, dir: join(root, rel) }))).filter((files) => files.some((f) => mine.has(f)));
+    if (clashes.length) verdict += `\nRecords share a number: ${clashes.map((f) => f.join(" and ")).join("; ")}. Give the one this change adds the next free number (its file name, and its title's number when it has one).`;
     console.log(verdict);
     if (process.env.GITHUB_STEP_SUMMARY) try { writeFileSync(process.env.GITHUB_STEP_SUMMARY, `### Beaket: who chose\n\n${verdict.replace(/\n/g, "\n\n")}\n`, { flag: "a" }); } catch {}
   } else if (cmd === "on" || cmd === "off") {
     // 0.27: Beaket without a team, turned on or off for this repository on this machine. Only that it is on is kept, in
-    // the config folder's on.json, never where records go: that is settled by the records in the repository itself.
+    // the config folder's on.json, for the repository (its remote, else its git folder), never where records go: that
+    // is settled by the records in the repository itself. On prints the session's rules at once, so that the session
+    // it was turned on in follows them without starting again.
     const git = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" });
     const root = (git.status === 0 && git.stdout.trim()) || resolvePath(process.cwd());
     const repos = onRepos();
-    if (cmd === "on") repos[root] = new Date().toISOString().slice(0, 10);
-    else delete repos[root];
+    delete repos[root];
+    if (cmd === "on") repos[repoKey(root)] = new Date().toISOString().slice(0, 10);
+    else delete repos[repoKey(root)];
     mkdirSync(CONFIG_DIR, { recursive: true });
     writeFileSync(ON_FILE, `${JSON.stringify({ repos }, null, 2)}\n`);
     const local = localDecisions();
-    if (cmd === "on")
+    if (cmd === "on") {
       console.log(
         local?.dir
           ? `Beaket is on in ${root}; its records are in ${local.rel}/, and new ones go there. Nothing was written to the repository.`
-          : `Beaket is on in ${root}, on this machine; nothing was written to the repository. It holds no decision record yet: before the first one, ask the person once where to keep them, offering in this order: ${offerWords(recordOffers(root))}. New sessions here get Beaket's rules.`,
+          : `Beaket is on in ${root}, on this machine, for every clone and worktree of this repository; nothing was written to the repository. It holds no decision record yet: ${firstWhere(root)}.`,
       );
-    else console.log(local ? `Turned off on this machine, but Beaket stays on in ${root}: ${local.from === "records" ? `the repository holds Beaket's records in ${local.rel}/` : "an empty decisions/ waits for its first record"}.` : `Beaket is off in ${root} on this machine.`);
+      const rules = ["session-start", "plain-words", "bundle-rule"].map((hook) => spawnSync(process.execPath, [self, hook], { encoding: "utf8" }).stdout?.trim()).filter(Boolean);
+      if (rules.length) console.log(`\nBeaket's rules, to follow in this session from now on (a new session gets them by itself):\n${rules.join("\n")}`);
+    } else console.log(local ? `Turned off on this machine, but Beaket stays on in ${root}: ${local.from === "records" ? `the repository holds Beaket's records in ${local.rel}/` : local.from === "folder" ? "it has a decisions/ folder" : "an empty decisions/ waits for its first record"}.` : `Beaket is off in ${root} on this machine.`);
+  } else if (cmd === "fit") {
+    // 0.27: a record the decision-record skill wrote, put in the form of the team's own records in its folder.
+    const file = sub;
+    if (!file || !existsSync(file)) throw new Error("Usage: fit <record file>");
+    const text = readFileSync(file, "utf8");
+    const shaped = asTheFolderShape(resolvePath(file), text);
+    if (shaped !== text) writeFileSync(file, shaped);
+    console.log(shaped === text ? `${basename(file)}: nothing to change (it is already in its folder's form, or the folder holds no record of the team's own).` : `${basename(file)}: now in the form of the team's own records in its folder (title, date, status and the sections theirs have).`);
   } else if (cmd === "index") {
     const config = needTeam();
     for (const r of await index(config)) console.log(`- ${r.title} (${r.date}) — ${r.file}${r.state !== "valid" ? ` [${r.state}]` : ""}`);
@@ -3066,7 +3362,7 @@ try {
       }
       list = await index(config);
     } else {
-      list = localIndex(local.dir, local.rel);
+      list = localIndex(recordFolders(local));
       // git keeps no empty folder, so a new clone would have no decisions/ and hear nothing: until the first record,
       // the folder holds a .gitkeep, made here when it is empty.
       if (local.from === "empty" && readdirSync(local.dir).length === 0) {
@@ -3078,16 +3374,18 @@ try {
     }
     const card = cardRule(!config);
     // A team on this machine but not trusted here: say why above the repository's own records.
-    const teamNote = [...(!config && Object.keys(readAll().teams).length && findMarker() ? [why] : []), ...(!config && splitNote(local) ? [splitNote(local)] : [])];
+    const teamNote = [...(!config && Object.keys(readAll().teams).length && findMarker() ? [why] : []), ...(!config && splitNote(local) ? [splitNote(local)] : []), ...(!config && clashNote(recordFolders(local)) ? [clashNote(recordFolders(local))] : [])];
     const share = config
       ? `To share a new record: node ${self} push <file>.`
-      : `A record is shared as the code is: commit the file under ${local.rel ? `${local.rel}/` : "the folder the person chose"}, in the same pull request as the change it belongs to. A record is the team's own document: plain Markdown that reads without Beaket. Nothing is sent to Beaket from this repository. Sharing records with a Beaket team, end-to-end encrypted, is a beta the person turns on themselves with the team skill; do not offer it unasked.`;
+      : `A record is shared as the code is: commit the file under ${local.rel ? `${local.rel}/` : onlyOffer(local.root) ? `${onlyOffer(local.root)}/` : "the folder the person chose"}, in the same pull request as the change it belongs to. A record is the team's own document: plain Markdown that reads without Beaket. Nothing is sent to Beaket from this repository. Sharing records with a Beaket team, end-to-end encrypted, is a beta the person turns on themselves with the team skill; do not offer it unasked.`;
     if (list.length === 0) {
       const head = config
         ? `This machine is in a Beaket team with no decision records yet${note}.`
         : local.rel
           ? `This repository keeps its decision records in ${local.rel}/ (Beaket, without a team), and has none yet.`
-          : `Beaket is on in this repository on this machine (without a team), and it holds no decision record yet. Before the first one is written, ask the person once where to keep the repository's decision records, offering in this order: ${offerWords(recordOffers(local.root))}. Pass the folder they chose as --folder to bundle-record or hand, or write the decision-record's file there. Once that record is merged, every teammate's Beaket finds it and follows the same folder, without asking.`;
+          : onlyOffer(local.root)
+            ? `Beaket is on in this repository on this machine (without a team), and it holds no decision record yet. The first one goes to ${onlyOffer(local.root)}/, the only folder to offer: write it there, with nothing to ask (bundle-record and hand put it there themselves). Once that record is merged, every teammate's Beaket finds it and follows the same folder.`
+            : `Beaket is on in this repository on this machine (without a team), and it holds no decision record yet. Before the first one is written, ask the person once where to keep the repository's decision records, offering in this order: ${offerWords(recordOffers(local.root))}. Pass the folder they chose as --folder to bundle-record or hand, or write the decision-record's file there. Once that record is merged, every teammate's Beaket finds it and follows the same folder, without asking.`;
       out([...teamNote, head, ...(gitkeep ? [gitkeep] : []), card, share].join("\n"));
       process.exit(0);
     }
@@ -3100,7 +3398,7 @@ try {
       : list.map((r) => `- ${r.title} (${r.date}) — ${r.file}${r.status !== "decided" ? ` [${r.status}]` : ""}`);
     const head = config
       ? `Your team's decision records (Beaket)${note}, newest first, sealed on this machine: open one with node ${self} read <file>, all with node ${self} read --all, or search them with node ${self} search <words>; to change one that is not in this repository, write it out with node ${self} read <file> --out decisions/<file> first and edit that file.`
-      : `This repository's decision records (Beaket, without a team), newest first, in ${local.rel}/ at the root of the repository (${local.root}): read a file there to open one, and search the folder for words.`;
+      : `This repository's decision records (Beaket, without a team), newest first, in ${recordFolders(local).map((f) => `${f.rel}/`).join(" and ")} at the root of the repository (${local.root}): read a file there to open one, and search the folder for words.`;
     const against = config
       ? `When a request goes against a record, stop before doing anything and say so in at most five lines: the record's title, date and file name, its decision, and the reason in the decider's words, with one source link. Then ask the person one question only: did the premise change? Check the record's Premises first; a premise the world no longer meets is the contradiction to name. If they say yes, update the record (the change, the date and who, under Changes), share it (node ${self} push <file>) and run node ${self} answer <file> changed; if they say no, run node ${self} answer <file> unchanged and drop or change the action. A record marked [questioned] or [changed] above has an open question or a changed premise: read its Changes before relying on it.`
       : "When a request goes against a record, stop before doing anything and say so in at most five lines: the record's title, date and file name, its decision, and the reason in the decider's words, with one source link. Then ask the person one question only: did the premise change? Check the record's Premises first; a premise the world no longer meets is the contradiction to name. If they say yes, update the record (the change, the date and who, under Changes, and Status: changed when the decision no longer stands as written) and put it in the same pull request; if they say no, drop or change the action. A record marked [open] above holds a question nobody has answered yet; one marked [changed], a changed premise: read its Changes before relying on it.";
@@ -3108,7 +3406,7 @@ try {
       [
         ...teamNote,
         head,
-        "Before changing something one of them covers, read that record and keep to its decision, or ask the person whether it should change. Cite a record by its title, its date and its file name (with its path under decisions/ when the repository has it), never as \"today\" or by a cache path alone.",
+        `Before changing something one of them covers, read that record and keep to its decision, or ask the person whether it should change. Cite a record by its title, its date and its file name (${config ? "with its path under decisions/ when the repository has it" : "with its path from the repository's root, as listed below"}), never as "today" or by a cache path alone.`,
         against,
         "Say what a record covers and what it does not: a case it does not name (another variant, product or scope) is not settled by it; say it is open and who decided the record, and ask. When someone asks to reopen a decision or switch to another option, give the reason the record has for each option it rejected, not only the one they name, and who to talk to before writing a proposal. When a request follows a record, mention it in one line at most. Mark anything not from a record or the team's sources as your own general knowledge, and before citing a document as current, check it is not superseded or from a cancelled project.",
         card,
