@@ -48,7 +48,7 @@ jobs:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
       # Outside the checkout, so that the script is not read as part of the change.
-      - run: curl -fsSL -o "$RUNNER_TEMP/beaket.mjs" https://raw.githubusercontent.com/beaket/plugins/v0.25.0/plugins/beaket/bin/beaket.mjs
+      - run: curl -fsSL -o "$RUNNER_TEMP/beaket.mjs" https://raw.githubusercontent.com/beaket/plugins/v0.26.0/plugins/beaket/bin/beaket.mjs
       - run: node "$RUNNER_TEMP/beaket.mjs" gate --base "origin/${{ github.base_ref }}"
 ```
 Make the check required in the branch's protection rules for it to hold a merge back.
