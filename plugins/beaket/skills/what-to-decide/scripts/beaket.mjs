@@ -403,12 +403,21 @@ const STATE_OPEN = /^(proposed|draft|open|under review|제안됨?|검토 ?중|�
 const STATUS_HEAD = /^(status|상태|状態|ステータス)$/i;
 const DECIDERS = /^(deciders|decision-makers|decision makers|decided by|owners?|결정자|결정한 사람|決定者|決めた人)$/i;
 const SLOTS = [
-  ["happened", /^(context|context and problem statement|problem statement|problem|background|배경|맥락|문제|상황|背景|コンテキスト|経緯|問題)$/i],
+  ["happened", /^(context|context and problem statement|problem statement|problem|background|배경|맥락|문제|상황|당시 상황|당시 상황과 제약|상황과 제약|背景|コンテキスト|経緯|問題)$/i],
   ["choice", /^(considered options|options|options considered|alternatives|alternatives considered|고려한 선택지|고려한 대안|선택지|대안|検討した選択肢|選択肢|代替案)$/i],
   ["chose", /^(decision|decision outcome|결정|결정 사항|決定|決定事項)$/i],
   ["why", /^(rationale|justification|reasons?|근거|이유|理由|根拠)$/i],
+  ["notChosen", /^(rejected options|options not chosen|not chosen|rejected alternatives|검토했지만 택하지 않은 안|택하지 않은 안|고르지 않은 안|기각한 안|기각한 선택지|採用しなかった案|却下した案)$/i],
   ["changes", /^(consequences|implications|결과|영향|結果|影響)$/i],
 ];
+// A record's title: its first-level heading, else a title in its front matter (records whose template keeps it there).
+function titleOf(text) {
+  const h1 = /^# (.+)$/m.exec(text)?.[1];
+  if (h1) return h1;
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text);
+  const v = fm && /^title:\s*(.+?)\s*$/m.exec(fm[1])?.[1];
+  return v ? v.replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1").replace(/\\"/g, '"') : undefined;
+}
 const plainValue = (l) => l.replace(/^\s*[-*]\s+/, "").replace(/\*\*/g, "").trim();
 
 // A record's front matter, its lines above the first section, and its sections.
@@ -445,10 +454,11 @@ function folderForm(file) {
     .slice(-5)
     .reverse();
   if (!theirs.length) return null;
-  const form = { values: [], heads: null, front: null, style: null, date: null, status: null, deciders: null };
+  const form = { values: [], heads: null, front: null, style: null, date: null, status: null, deciders: null, h1: false };
   for (const text of theirs) {
     const { front, top, sections } = partsOf(text);
     form.front ??= front?.map((f) => f.key) ?? null;
+    if (top.some((l) => /^#\s/.test(l))) form.h1 = true;
     // Their headings from the record that has the most of them, the newest when two have as many: a short record (a
     // Status alone) does not hide the sections their template has.
     if (sections.length > (form.heads?.length ?? 0)) form.heads = sections.map((s) => s.head);
@@ -512,12 +522,15 @@ function asTheFolderShape(file, text) {
   if (!form) return numbered;
   const build = (withSections) => {
     const { front, top, sections } = partsOf(numbered);
-    const title = top.find((l) => /^#\s/.test(l)) ?? "";
+    // The title goes where theirs is: a first-level heading, the front matter's title, or both.
+    const titleText = titleOf(numbered) ?? "";
+    const inFront = !!form.front?.includes("title");
+    const title = !inFront || form.h1 ? top.find((l) => /^#\s/.test(l)) ?? (titleText ? `# ${titleText}` : "") : "";
     // The lines under the title in any style, the front matter and a Status section, so that a record already in the
     // team's form (fit run twice, or a record that took their form before) keeps its date, status and deciders.
     const named = (key) => (/^(date|날짜|日付)$/i.test(key) || key === form.date?.front ? "Date" : /^(status|상태|状態)$/i.test(key) || key === form.status?.front ? "Status" : DECIDERS.test(key) ? "Decided by" : null);
     const heads = [
-      ...(front ?? []).map((x) => ({ label: named(x.key) ?? x.key, value: x.value, front: !named(x.key) })),
+      ...(front ?? []).filter((x) => x.key !== "title").map((x) => ({ label: named(x.key) ?? x.key, value: x.value, front: !named(x.key) })),
       ...top.filter((l) => !/^#\s/.test(l)).map((l) => labelLine(l)).filter(Boolean).map((h) => ({ ...h, label: named(h.label) ?? h.label })),
     ];
     const statusSection = sections.find((s) => STATUS_HEAD.test(s.head));
@@ -526,7 +539,7 @@ function asTheFolderShape(file, text) {
       if (v) heads.push({ label: "Status", value: STATE_DONE.test(v) ? "decided" : STATE_OPEN.test(v) ? "open" : v });
     }
     if (statusSection) sections.splice(sections.indexOf(statusSection), 1);
-    const fm = [];
+    const fm = inFront && titleText ? [`title: ${/[:#"'\\]|^[-?[{&*!|>%@`\s]|\s$/.test(titleText) ? JSON.stringify(titleText) : titleText}`] : [];
     const lines = [];
     const restyle = (label, value) => (form.style ?? "- {L}: {V}").replace("{L}", label).replace("{V}", value);
     let status = null;
@@ -611,7 +624,7 @@ function localIndex(folders) {
           const file = join(dir, f);
           const text = readFileSync(file, "utf8");
           if (PRIVATE.test(text)) return [];
-          const title = shown(/^# (.+)$/m.exec(text)?.[1] ?? basename(f, ".md"), 80);
+          const title = shown(titleOf(text) ?? basename(f, ".md"), 80);
           const date = day(line(text, ["Date", "날짜", "日付"])) ?? headOf(text).day ?? day(f.slice(0, 10)) ?? statSync(file).mtime.toISOString().slice(0, 10);
           return [{ file: `${rel}/${shown(f, 80)}`, title, date, status: statusOf(text) }];
         }),
@@ -978,10 +991,10 @@ function headOf(text) {
 }
 
 function passportOf(file, text) {
-  const title = /^# (.+)$/m.exec(text)?.[1] ?? basename(file, ".md");
+  const title = titleOf(text) ?? basename(file, ".md");
   const slugWords = basename(file, ".md").replace(/^\d{4}-\d{2}-\d{2}-/, "").replace(/-/g, " ");
   const head = headOf(text);
-  const label = (/^# (.+)$/m.test(text) ? title : slugWords).slice(0, MAX_LABEL);
+  const label = (titleOf(text) ? title : slugWords).slice(0, MAX_LABEL);
   const owner = (line(text, ["Decided by", "결정자", "決定者", "決めた人"]) ?? head.who ?? line(text, ["Handed by"]) ?? userInfo().username).slice(0, 80);
   const decided = day(line(text, ["Date", "날짜", "日付"])) ?? head.day ?? new Date().toISOString().slice(0, 10);
   const reviewBy = day(line(text, ["Review by", "다시 볼 날", "見直す日"])) ?? null;
@@ -1049,7 +1062,7 @@ async function index(config) {
   const passports = await readPassports(config);
   return (await cachedRecords(config))
     .map(({ id, name, text, at }) => {
-      const title = shown(/^# (.+)$/m.exec(text)?.[1] ?? name, 80);
+      const title = shown(titleOf(text) ?? name, 80);
       const date = day(/^- (?:Date|날짜|日付):\s*(\S+)/m.exec(text)?.[1]) ?? at.toISOString().slice(0, 10);
       const state = STATES.has(passports[id]?.state) ? passports[id].state : "valid";
       return { file: shown(name, 80), title, date, state };
@@ -1173,7 +1186,7 @@ function openItemsOf(records, today = new Date().toISOString().slice(0, 10), me 
     const date = meta.decidedOn ?? day(line(r.text, ["Date", "날짜", "日付"])) ?? headOf(r.text).day ?? r.at.toISOString().slice(0, 10);
     const review = meta.remindedOn ? null : (meta.remindOn ?? day(line(r.text, ["Review by", "다시 볼 날", "見直す日"])) ?? null);
     const to = line(r.text, TO_DECIDE);
-    return { ...r, date, due: review !== null && review <= today, title: /^# (.+)$/m.exec(r.text)?.[1] ?? r.name, to, mine: !!to && to.trim().toLowerCase() === me.trim().toLowerCase() };
+    return { ...r, date, due: review !== null && review <= today, title: titleOf(r.text) ?? r.name, to, mine: !!to && to.trim().toLowerCase() === me.trim().toLowerCase() };
   });
   const answered = new Set(all.flatMap((r) => itemsUnder(r.text, ANSWERS).map((a) => sameItem(a.replace(/^[^\s:]+:\s+/, "")))));
   // A question handed to a named person comes first on that person's machine (decisions/2026-11-08-handed-question-names-answerer.md).
@@ -2847,7 +2860,7 @@ try {
   } else if (cmd === "team" && sub === "log") {
     const config = await refreshKeys(needTeam());
     const names = Object.fromEntries((await members(config)).map((m) => [m.id, m.name]));
-    const titles = Object.fromEntries((await cachedRecords(config)).map((r) => [r.id, /^# (.+)$/m.exec(r.text)?.[1] ?? r.name]));
+    const titles = Object.fromEntries((await cachedRecords(config)).map((r) => [r.id, titleOf(r.text) ?? r.name]));
     const entries = [];
     for (let after = 0; ; ) {
       const page = await call(config, "GET", `/api/teams/${config.team}/log?after=${after}`);
@@ -2941,7 +2954,7 @@ try {
     if (files.length === 0) console.log(`No records in ${dir}.`);
     for (const f of files) {
       const text = readFileSync(join(dir, f), "utf8");
-      const title = /^# (.+)$/m.exec(text)?.[1] ?? f;
+      const title = titleOf(text) ?? f;
       const state = PRIVATE.test(text) ? "private" : ID_LINE.test(text) ? "shared" : "not shared";
       console.log(`- ${state}: ${join(dir, f)} — ${title}`);
     }
@@ -3175,7 +3188,7 @@ try {
     const [from, kind] = rest;
     if (!file || !existsSync(file) || from !== "card" || !(kind === "other" || kindOf(kind))) throw new Error(`Usage: trail <record file> card <kind>, kind one of ${KINDS.map((k) => k.key).join(", ")}, or other.`);
     const text = readFileSync(file, "utf8");
-    const title = /^# (.+)$/m.exec(text)?.[1] ?? basename(file, ".md");
+    const title = titleOf(text) ?? basename(file, ".md");
     writeFileSync(file, withTrail(text, [trailLine("person", "card", kindOf(kind)?.key ?? "other", "chose", title, textLanguage(text))]));
     console.log(`${basename(file)}: Who chose says the person chose it, on a card.`);
   } else if (cmd === "tally") {

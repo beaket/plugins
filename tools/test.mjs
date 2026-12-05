@@ -599,6 +599,25 @@ test("a record takes the form of MADR: front matter and its headings; fit does i
   assert.match(r.run(["session-start"]).out, /메일은 하루 한 번/);
 });
 
+test("records whose title is in the front matter: listed by that title, and a new record keeps the title there", () => {
+  const r = repo();
+  writeFileSync(join(r.dir, "decisions", "2026-11-30-step-aside.md"), "---\nschema: 1\ntitle: 비켜 서기는 가까운 곳에서 찾는다\nstatus: accepted\ndecided_at: 2026-11-30\nowner: \"@jin\"\n---\n## 결정\n가까운 곳.\n\n## 이유\n멀리 걸으면 자리를 뜬다.\n\n## 당시 상황과 제약\n좁은 화면.\n\n## 검토했지만 택하지 않은 안\n- 끝까지 걷기\n");
+  r.git("add", "-A");
+  r.git("commit", "-qm", "their record");
+  assert.match(r.run(["session-start"]).out, /- 비켜 서기는 가까운 곳에서 찾는다 \(2026-11-30\)/);
+  const out = r.run(["bundle-record", "-"], BUNDLE);
+  assert.equal(out.code, 0, out.err);
+  const [file] = r.records().filter((f) => f.includes("주문"));
+  const rec = r.read(file);
+  assert.match(rec, /^---\ntitle: 주문을 파일에 저장하기로 했어요\nstatus: accepted\ndecided_at: \d{4}-\d{2}-\d{2}\nowner: 박서연\n---\n/);
+  assert.doesNotMatch(rec, /^# /m, "no heading title where theirs have none");
+  assert.match(rec, /^## 당시 상황과 제약$/m);
+  assert.match(rec, /^## 결정$/m);
+  assert.match(rec, /^## 이유$/m);
+  assert.match(r.run(["fit", "decisions/" + file]).out, /nothing to change/);
+  assert.equal(JSON.parse(r.run(["next"]).out.replace(/^[^{]*/, "")).title, "주문을 파일에 저장하기로 했어요");
+});
+
 test("a Beaket record is known by its shape: not the team's own ADRs, not an ignored file", () => {
   const r = adrRepo();
   mkdirSync(join(r.dir, "notes"), { recursive: true });
