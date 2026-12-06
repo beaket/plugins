@@ -1643,6 +1643,11 @@ function configPath(base, pattern) {
   return (f) => re.test(f);
 }
 
+// A path inside tests, fixtures or examples: a migration folder there is a test's, not the app's database.
+const TEST_PATH = /(^|\/)(tests?|spec|specs|__tests__|fixtures?|testdata|examples?)\//;
+// django itself as a dependency, not a package named django-something.
+const DJANGO_DEP = /(^|["'\s,\[])django\s*(?=[<>=~!;,"'\[\]\s]|$)/im;
+
 // Where the repository's database structure is written, as its own tools' config says: the files that declare it
 // (schema: path → tool) and the folders of migrations the tools run (migrations: folder → tool).
 function dbLayout(tree) {
@@ -1663,26 +1668,43 @@ function dbLayout(tree) {
       for (const m of value.matchAll(/["'`]([^"'`]+)["'`]/g)) schema.push({ test: configPath(dir, m[1]), tool: "drizzle" });
       migrations.set(posixJoin(dir, /\bout["']?\s*:\s*["'`]([^"'`]+)["'`]/.exec(text)?.[1] ?? "drizzle"), "drizzle");
     } else if (name === "alembic.ini") {
-      const at = /^\s*script_location\s*=\s*(.+?)\s*$/m.exec(tree.read(f) ?? "")?.[1];
-      if (at) migrations.set(posixJoin(dir, at.replace(/^%\(here\)s\/?/, ""), "versions"), "alembic");
+      // script_location is read from where alembic runs, which is the ini's folder or the repository's root; without
+      // one (Flask-Migrate and others set it in code), the folder of the ini, its env.py and versions/.
+      const at = /^\s*script_location\s*=\s*(.+?)\s*$/m.exec(tree.read(f) ?? "")?.[1]?.replace(/^%\(here\)s\/?/, "");
+      if (at) for (const d of new Set([posixJoin(dir, at, "versions"), posixJoin(at, "versions")])) migrations.set(d, "alembic");
+      else if (has.has(posixJoin(dir, "env.py"))) migrations.set(posixJoin(dir, "versions"), "alembic");
     } else if (name === "Gemfile" && /^\s*gem\s+["'](rails|activerecord)["']/m.test(tree.read(f) ?? "")) {
       for (const s of ["db/schema.rb", "db/structure.sql"]) schema.push({ test: (x) => x === posixJoin(dir, s), tool: "rails" });
       migrations.set(posixJoin(dir, "db/migrate"), "rails");
+      // Engines and plugins inside the app keep their own db/migrate (and db/post_migrate, run after deploy).
+      for (const x of files) if (inDir(x, dir) && !TEST_PATH.test(x.slice(dir ? dir.length + 1 : 0)) && /(^|\/)db\/(post_)?migrate\/[^/]+\.rb$/.test(x)) migrations.set(dirOf(x), "rails");
     } else if (name === "manage.py") {
       for (const x of files) if (inDir(x, dir) && /(^|\/)migrations\/__init__\.py$/.test(x)) migrations.set(dirOf(x), "django");
     } else if (/^knexfile\.(m?[jt]s|cjs)$/.test(name)) {
-      migrations.set(posixJoin(dir, /\bdirectory\s*:\s*["'`]([^"'`]+)["'`]/.exec(tree.read(f) ?? "")?.[1] ?? "migrations"), "knex");
+      // The directory of its migrations block, not of its seeds; knex's own default when the block names none.
+      const text = tree.read(f) ?? "";
+      const block = /\bmigrations\s*:\s*\{([^}]*)\}/.exec(text)?.[1];
+      const at = /\bdirectory\s*:\s*["'`]([^"'`]+)["'`]/.exec(block ?? text.replace(/\bseeds\s*:\s*\{[^}]*\}/g, ""))?.[1];
+      migrations.set(posixJoin(dir, at ?? "migrations"), "knex");
     } else if (f.endsWith("supabase/config.toml")) {
       migrations.set(posixJoin(dir, "migrations"), "supabase");
     } else if (name === "artisan" && has.has(posixJoin(dir, "composer.json"))) {
       migrations.set(posixJoin(dir, "database/migrations"), "laravel");
     } else if (name === "mix.exs") {
+      // Every repo's migrations: priv/repo/migrations, and priv/<other repo>/migrations for a second database.
       migrations.set(posixJoin(dir, "priv/repo/migrations"), "ecto");
+      for (const x of files) if (inDir(x, dir) && /^priv\/[^/]+\/migrations\/[^/]+\.exs$/.test(x.slice(dir ? dir.length + 1 : 0))) migrations.set(dirOf(x), "ecto");
     } else if (/^\d+_[\w.-]+\.(up|down)\.sql$/.test(name)) {
       migrations.set(dir, "golang-migrate");
     } else if (/^[VRU]\d+(?:[._]\d+)*__[\w.-]+\.sql$/.test(name)) {
       migrations.set(dir, "flyway");
     }
+  }
+  // Django without a manage.py at its root (it runs from a package entry point): a dependency on django in a Python
+  // manifest, and the apps' migrations/ folders, each with a numbered migration, outside tests and fixtures.
+  if (![...migrations.values()].includes("django") && files.some((f) => /(^|\/)(pyproject\.toml|setup\.cfg|setup\.py|Pipfile|requirements[\w.-]*\.txt)$/.test(f) && DJANGO_DEP.test(tree.read(f) ?? ""))) {
+    const numbered = new Set(files.filter((f) => /(^|\/)migrations\/\d{4}_\w+\.py$/.test(f)).map(dirOf));
+    for (const x of files) if (/(^|\/)migrations\/__init__\.py$/.test(x) && numbered.has(dirOf(x)) && !TEST_PATH.test(x)) migrations.set(dirOf(x), "django");
   }
   for (const d of [...migrations.keys()]) if (!hasDir(d)) migrations.delete(d);
   return { schema, migrations };
