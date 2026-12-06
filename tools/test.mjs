@@ -337,6 +337,88 @@ test("gate reads a database's structure where the project's own tools say it is,
   assert.match(renamed.out, /renamed 20261101000000_init\/migration\.sql to 20261205000000_init\/migration\.sql, which changes the order migrations run in/);
 });
 
+// Files at paths, written and committed on a new branch of a repository; returns the branch it started from.
+function commitFiles(r, files, message) {
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(r.dir, path)), { recursive: true });
+    writeFileSync(join(r.dir, path), text);
+  }
+  r.git("add", "-A");
+  r.git("commit", "-qm", message);
+}
+
+test("gate finds migrations where big projects keep them: Django without manage.py, Alembic set in code or from the root, Knex beside its seeds, Rails plugins, a second Ecto repo", () => {
+  // Each layout: what the repository has on its base, a migration the change adds (held back), and a file that only looks
+  // like one (passes).
+  const layouts = [
+    {
+      tool: "django",
+      base: {
+        "pyproject.toml": '[project]\ndependencies = [\n  "django>=5.2",\n  "django-csp>=3.8",\n]\n',
+        "src/shop/migrations/__init__.py": "",
+        "src/shop/migrations/0001_initial.py": "class Migration: pass\n",
+        "fixtures/safe_app/migrations/__init__.py": "",
+        "fixtures/safe_app/migrations/0001_initial.py": "class Migration: pass\n",
+      },
+      held: "src/shop/migrations/0002_order_paid.py",
+      passes: "fixtures/safe_app/migrations/0002_bad_flow.py",
+    },
+    {
+      tool: "alembic",
+      base: { "app/migrations/alembic.ini": "[alembic]\nfile_template = %%(rev)s_%%(slug)s\n", "app/migrations/env.py": "", "app/migrations/versions/a1_init.py": "" },
+      held: "app/migrations/versions/b2_add_avatar.py",
+      passes: "app/reports/schemas.py",
+    },
+    {
+      tool: "alembic",
+      base: { "pkg/store/db_migrations/alembic.ini": "[alembic]\nscript_location = pkg/store/db_migrations\n", "pkg/store/db_migrations/env.py": "", "pkg/store/db_migrations/versions/a1_init.py": "" },
+      held: "pkg/store/db_migrations/versions/b2_add_index.py",
+      passes: "pkg/store/tracking.py",
+    },
+    {
+      tool: "knex",
+      base: {
+        "backend/src/db/knexfile.ts": 'export default { development: { seeds: { directory: "./seeds" }, migrations: { tableName: "app_migrations" } } };\n',
+        "backend/src/db/migrations/20250101_init.ts": "",
+        "backend/src/db/seeds/1-user.ts": "",
+      },
+      held: "backend/src/db/migrations/20250725_cert_chain.ts",
+      passes: "backend/src/db/seeds/2-org.ts",
+    },
+    {
+      tool: "rails",
+      base: { Gemfile: 'gem "rails"\n', "db/migrate/20250101_init.rb": "", "plugins/chat/db/migrate/20250101_chat.rb": "", "plugins/chat/spec/fixtures/db/migrate/20250101_x.rb": "" },
+      held: "plugins/chat/db/migrate/20251127_delete_old_defaults.rb",
+      passes: "plugins/chat/spec/fixtures/db/migrate/20251127_y.rb",
+    },
+    {
+      tool: "ecto",
+      base: { "mix.exs": "defmodule App.MixProject do end\n", "priv/repo/migrations/20230101_init.exs": "", "priv/ingest_repo/migrations/20230101_events.exs": "" },
+      held: "priv/ingest_repo/migrations/20241216_add_scroll_depth.exs",
+      passes: "priv/ingest_repo/seeds.exs",
+    },
+  ];
+  for (const { tool, base, held, passes } of layouts) {
+    const r = repo();
+    commitFiles(r, base, "base");
+    r.git("checkout", "-qb", "change");
+    commitFiles(r, { [passes]: "x = 1\n" }, "looks like one");
+    const pass = r.run(["gate", "--base", "work"]);
+    assert.equal(pass.code, 0, `${tool}: ${passes}\n${pass.out}`);
+    commitFiles(r, { [held]: "x = 1\n" }, "a migration");
+    const fail = r.run(["gate", "--base", "work"]);
+    assert.equal(fail.code, 1, `${tool}: ${held}\n${fail.out}`);
+    assert.match(fail.out, new RegExp(`schema\\s+${held.replace(/[.]/g, "\\.")}\\s+${tool} migration: added`));
+  }
+
+  // A package named django-something is not Django.
+  const r = repo();
+  commitFiles(r, { "requirements.txt": "django-environ==0.11\n", "lib/migrations/__init__.py": "", "lib/migrations/0001_initial.py": "" }, "base");
+  r.git("checkout", "-qb", "change");
+  commitFiles(r, { "lib/migrations/0002_more.py": "" }, "not django");
+  assert.equal(r.run(["gate", "--base", "work"]).code, 0);
+});
+
 test("gate counts an outside service's SDK the code starts to call, not a new package or a version bump", () => {
   const r = repo();
   mkdirSync(join(r.dir, "src", "lib"), { recursive: true });
