@@ -1,0 +1,60 @@
+# Tag and release the plugin when its version goes up, so that the pinned install and the CI example in
+# plugins/beaket/README.md (both read the v<version> tag) work as soon as a new version is on main.
+#
+# On every push to main: the version is the one in plugins/beaket/.claude-plugin/plugin.json. When its tag v<version>
+# is not there yet, the code at the commit that set that version is checked (copies the same, tests pass), and the tag
+# and a release are made at that commit. A tag that is already there is left as it is. The release's changes come from
+# release-notes/v<version>.md on main, written in the pull request that raises the version; with none, GitHub lists the
+# merged pull requests instead. When the check fails, nothing is made: fix it and raise the patch version.
+name: release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: plan
+        run: node tools/release.mjs plan | tee -a "$GITHUB_OUTPUT"
+      - name: Nothing to do
+        if: steps.plan.outputs.exists == 'true'
+        run: echo "${{ steps.plan.outputs.tag }} is already there; nothing is made." >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the code at the version's commit
+        if: steps.plan.outputs.exists == 'false'
+        env:
+          SHA: ${{ steps.plan.outputs.sha }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/at" "$SHA"
+          cd "$RUNNER_TEMP/at"
+          node tools/copy-script.mjs --check
+          node --test tools/test.mjs
+      - name: Tag and release
+        if: steps.plan.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          SHA: ${{ steps.plan.outputs.sha }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          cd "$RUNNER_TEMP/at"
+          node "$GITHUB_WORKSPACE/tools/release.mjs" notes "$TAG" --changes "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
+          generated=()
+          git cat-file -e "$GITHUB_SHA:release-notes/$TAG.md" 2>/dev/null || generated=(--generate-notes)
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "beaket $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" "${generated[@]}"
+          echo "Made $TAG at $SHA: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
