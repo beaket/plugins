@@ -1,6 +1,6 @@
 {
   "name": "beaket",
-  "version": "0.27.1",
+  "version": "0.28.0",
   "description": "Claude Code asks before it builds what is hard to undo, shows what it chose alone at the end of the work, and keeps your answers as decision records in your repository. No account, no server.",
   "author": { "name": "Beaket" }
 }
