@@ -1,6 +1,6 @@
 {
   "name": "beaket",
-  "description": "Beaket: decide with only the context a decision needs.",
+  "description": "Beaket: know what your AI chose before it merges.",
   "owner": {
     "name": "Beaket"
   },
@@ -8,7 +8,7 @@
     {
       "name": "beaket",
       "source": "./plugins/beaket",
-      "description": "Cut the context of one decision down to what it needs."
+      "description": "Claude Code asks before it builds what is hard to undo, shows what it chose alone at the end of the work, and keeps your answers as decision records in your repository. No account, no server."
     }
   ]
 }
