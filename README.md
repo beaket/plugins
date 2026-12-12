@@ -3,24 +3,32 @@
 Claude Code plugins by Beaket.
 
 ## beaket
-Two skills that feed each other.
+Your AI coding agent makes choices you never asked about: what it stores, what it sends, what customers see, what it costs to run. Beaket has Claude Code ask you before it builds what is hard to undo, and at the end of the work shows you, in one box, what it still chose alone. Your answers become a decision record in your repository, in the same pull request as the change, and the next session reads them before it works.
 
-**decision-brief.** Name a decision you must make, and it reads what your team wrote about it in Slack, Jira, Confluence, Notion, Google Meet notes and GitHub, and gives you one page with only what the decision needs: the options, what is agreed, what is open, what nobody knows, what keeps being argued, and what the decision leans on, each line linked to its source. Everything is read on your machine, through the connectors your Claude Code already has, with your own access. Nothing is sent to Beaket.
-
-**decision-record.** When you decide, say what you chose, why, and who you talked with. It drafts the rest from the brief, you confirm, and it writes one file to your repository's decision records folder (`decisions/`, or the `docs/adr` or `docs/decisions` it already has). Commit it and your team can read it; the next brief finds it.
+It needs no account and connects to no server. Records are plain markdown files your team reviews and merges like code.
 
 ### Install
-In Claude Code:
+In Claude Code 2.1.275 or later:
 ```
-/plugin marketplace add beaket/plugins
-/plugin install beaket@beaket
+/plugin install beaket --marketplace beaket/plugins
 ```
-Connect Slack, Atlassian, Notion and Google Drive first (`/mcp`). Then, for example:
-```
-We need to decide whether the order event pipeline goes to Kafka (MSK) or to SQS/SNS with EventBridge. Give me only what the decision needs.
-```
+In earlier versions, `/plugin marketplace add beaket/plugins`, then `/plugin install beaket@beaket`.
 
-### Share records with your team, end-to-end encrypted
-Ask Claude to make a Beaket team (the **team** skill), then to invite each teammate. Each invite goes on your clipboard and works for one person, once, within a day; send it privately, and they copy it and ask Claude to join. From then on a record you confirm is encrypted on your machine and shared; Beaket keeps it but cannot read it, because the team's key never leaves your team's machines. A manager can remove one member, and every member can see who joined, shared, pulled and removed what. Every brief and every new Claude Code session of a member reads the team's records first, and when you must choose, your assistant puts the choice to you as a card a teammate who was not there can read, and your answer is kept as a team decision. A record you keep to yourself is never shared.
+### Turn it on in a repository
+Beaket is on in a repository that already keeps Beaket's decision records, or has a `decisions/` folder at its root:
+```
+mkdir decisions && touch decisions/.gitkeep
+```
+Commit it, so every teammate's Beaket is on too. To try it on your machine only, ask Claude Code to turn Beaket on here. A repository with neither hears nothing from the plugin.
 
-What leaves your machine, line by line: [plugins/beaket/README.md](plugins/beaket/README.md).
+Then work as usual. When Claude must choose something hard to undo, it puts the choice to you as a card first. When the work is done, before the pull request, it shows what it chose alone; you keep, change or hand each choice to the team, and the record goes in the pull request with a short summary at the top of its description.
+
+### What leaves your machine
+Nothing goes to Beaket unless you make or join a team. What Claude reads goes to the model, as in any Claude Code session. Checking what a record rests on runs `claude -p` on your own Claude plan. Line by line: [plugins/beaket/README.md](plugins/beaket/README.md).
+
+### More in the plugin
+- **A check before the merge.** `gate` holds a pull request back in CI when it changes a database's structure or starts calling an outside service and no record says who chose it.
+- **decision-brief.** Name a decision you must make, and it reads what your team wrote about it in Slack, Jira, Confluence, Notion, Google Meet notes and GitHub, through the connectors your Claude Code already has, and gives you one page, each line linked to its source.
+- **Team sharing (beta, off by default).** Share records with your team end-to-end encrypted, on Beaket's beta server: Beaket keeps them but cannot read them. Ask Claude to make a Beaket team, then to invite each teammate.
+
+Details: [plugins/beaket/README.md](plugins/beaket/README.md). License: Apache-2.0.
