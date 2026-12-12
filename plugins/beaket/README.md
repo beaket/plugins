@@ -18,10 +18,10 @@ In earlier versions, `/plugin marketplace add beaket/plugins`, then `/plugin ins
 ### Pin a release
 For a security review, install from a release tag rather than the default branch:
 ```
-/plugin marketplace add beaket/plugins#v0.27.1
+/plugin marketplace add beaket/plugins#v0.28.0
 /plugin install beaket@beaket
 ```
-From a shell, `claude plugin marketplace add beaket/plugins#v0.27.1` does the same. An organization can allow only that source in its managed settings with `strictKnownMarketplaces: [{"source": "github", "repo": "beaket/plugins", "ref": "v0.27.1"}]`. Auto-update is off for this marketplace unless someone turns it on. Each release is tagged `v<version>` and its notes give the SHA-256 of `bin/beaket.mjs`; `node bin/beaket.mjs verify` prints the hash of the copy you have and checks that every skill's copy is the same. The plugin has no dependencies and installs nothing else.
+From a shell, `claude plugin marketplace add beaket/plugins#v0.28.0` does the same. An organization can allow only that source in its managed settings with `strictKnownMarketplaces: [{"source": "github", "repo": "beaket/plugins", "ref": "v0.28.0"}]`. Auto-update is off for this marketplace unless someone turns it on. Each release is tagged `v<version>` and its notes give the SHA-256 of `bin/beaket.mjs`; `node bin/beaket.mjs verify` prints the hash of the copy you have and checks that every skill's copy is the same. The plugin has no dependencies and installs nothing else.
 
 ## Without a team
 The plugin connects to no server until you make or join a team. Without one, Beaket is on in a repository that already holds Beaket's decision records, wherever they are; in one with a `decisions/` folder at its root, whatever it holds (`mkdir decisions && touch decisions/.gitkeep`, committed, since git keeps no empty folder; when a session starts in an empty `decisions/`, the plugin makes the `.gitkeep` itself and says so); and in one you turn it on in yourself, on your machine only (ask Claude Code to turn Beaket on here, or run `node <plugin>/bin/beaket.mjs on`; `off` undoes it). `on` is kept for the repository, not the folder: by its `origin` remote when it has one, so every clone and worktree of it is on, and the session it is run in gets Beaket's rules at once. A folder of the team's own decision records (`docs/adr`, `docs/decisions`, `doc/adr`, `adr`, `docs/architecture/decisions` and the like) does not turn it on by itself: a repository with none of these hears nothing from the plugin. Where Beaket is on, every new session lists the records, newest first, and is given the rules for a card when you must choose, for the bundle of what the AI chose at the end of the work, and plain words.
@@ -52,7 +52,7 @@ jobs:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
       # Outside the checkout, so that the script is not read as part of the change.
-      - run: curl -fsSL -o "$RUNNER_TEMP/beaket.mjs" https://raw.githubusercontent.com/beaket/plugins/v0.27.1/plugins/beaket/bin/beaket.mjs
+      - run: curl -fsSL -o "$RUNNER_TEMP/beaket.mjs" https://raw.githubusercontent.com/beaket/plugins/v0.28.0/plugins/beaket/bin/beaket.mjs
       - run: node "$RUNNER_TEMP/beaket.mjs" gate --base "origin/${{ github.base_ref }}"
 ```
 Make the check required in the branch's protection rules for it to hold a merge back.
