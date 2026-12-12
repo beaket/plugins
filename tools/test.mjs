@@ -246,7 +246,8 @@ test("tally counts hard-to-undo choices by who, within dates", () => {
   assert.equal(all.records, 3);
   assert.deepEqual(all.hard, { choices: 7, person: 3, ai: 3, handed: 1, personShare: 42.9 });
   assert.deepEqual(all.hardByWhere.card, { choices: 1, person: 1, ai: 0, handed: 0, personShare: 100 });
-  const week = JSON.parse(r.run(["tally", "--since", "2026-12-07", "--until", "2026-12-13", "--json"]).out);
+  // One day that holds only the record written above, not the bundle's record, which is dated the day the test runs.
+  const week = JSON.parse(r.run(["tally", "--since", "2026-12-08", "--until", "2026-12-08", "--json"]).out);
   assert.equal(week.records, 1);
   assert.deepEqual(week.hard, { choices: 1, person: 1, ai: 0, handed: 0, personShare: 100 });
   assert.match(r.run(["tally"]).out, /Hard to undo \(data, schema, money, seen, outside\): 7 choice\(s\)/);
